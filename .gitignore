@@ -1,0 +1,24 @@
+# Python environments & caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Rust build artifacts (keep source, exclude target/)
+hf_dl/target/
+qwen4_e8_engine/target/
+*.pdb
+
+# Model weights, shards, and output binaries
+*.safetensors
+*.bin
+*.part
+_stream_cache/
+_test_out/
+out_qwen4_e8/
+out_qwen4_e8_awq/
+.cache/
+
+# Calibration dumps & local logs
+awq_calib.json
+*.log
