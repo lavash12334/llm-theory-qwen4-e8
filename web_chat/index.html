@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f9f7f2">
+  <title>Qwen — локальная студия</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbol-bank" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M14.5 4 20 9.5l-3.5 1-2 4v3l-8-8h3zM6 18l4-4"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9m5.4-6.4a8 8 0 1 1-10.8 0"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M9 5v14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3a10 10 0 0 0 9 9 10 10 0 0 0-9 9 10 10 0 0 0-9-9 10 10 0 0 0 9-9Z"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-15-4 18"/></symbol>
+    <symbol id="i-write" viewBox="0 0 24 24"><path d="M12 20H4v-3L16 5l3 3-9 9m4-10 3 3m1 10h2"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 7 3v5c0 5-3 7.8-7 10-4-2.2-7-5-7-10V6Zm-3 9 2 2 4-4"/></symbol>
+  </svg>
+
+  <div class="workspace">
+    <button class="scrim" id="scrim" type="button" aria-label="Закрыть параметры" hidden></button>
+    <aside class="sidebar" id="sidebar" aria-label="Параметры чата">
+      <div class="brand">
+        <img src="/icon.svg" width="42" height="42" alt="">
+        <div><div class="brand-name">Qwen</div><div class="eyebrow brand-caption">Локальная студия</div></div>
+        <button class="icon-button close-sidebar" id="close-sidebar" type="button" aria-label="Закрыть параметры"><svg class="icon"><use href="#i-close"/></svg></button>
+      </div>
+
+      <button class="new-chat" id="new-chat" type="button">
+        <svg class="icon"><use href="#i-plus"/></svg> Новый чат
+      </button>
+
+      <div class="sidebar-settings">
+        <p class="eyebrow rail-label">Контекст модели</p>
+        <section class="budget" aria-label="Бюджет токенов">
+          <p class="budget-title"><strong id="window-size">512</strong><span> токенов</span></p>
+          <p class="budget-caption" id="budget-caption">Общее окно для запроса и ответа</p>
+          <progress id="budget-meter" max="512" value="0" aria-label="Токены запроса"></progress>
+          <dl class="budget-legend">
+            <div><dt><span class="legend-dot input-dot"></span> В запросе</dt><dd id="input-count">—</dd></div>
+            <div><dt><span class="legend-dot answer-dot"></span> Место для ответа</dt><dd id="answer-count">—</dd></div>
+          </dl>
+          <p class="budget-extra" id="budget-extra" hidden></p>
+        </section>
+
+        <label class="reserve" for="reserve">Резерв для ответа</label>
+        <div class="select-wrap">
+          <select id="reserve" aria-describedby="reserve-hint">
+            <option value="96">96 токенов · больше истории</option>
+            <option value="192" selected>192 токена · баланс</option>
+            <option value="288">288 токенов · больше ответа</option>
+          </select>
+          <svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg>
+        </div>
+        <p class="field-hint" id="reserve-hint">Это не потолок: ответ может занять всё оставшееся место.</p>
+        <label class="check-setting" for="thinking">
+          <input type="checkbox" id="thinking" aria-describedby="thinking-hint"> Рассуждения Qwen
+        </label>
+        <p class="field-hint" id="thinking-hint">Короткий режим. Рассуждение и ответ делят одно окно в 512 токенов.</p>
+
+        <details class="memory" id="memory-panel">
+          <summary><svg class="icon"><use href="#i-pin"/></svg> Закреплённые факты <svg class="icon chevron"><use href="#i-chevron"/></svg></summary>
+          <p class="field-hint" id="memory-hint">До 64 токенов. Останутся в запросе, даже если старые ходы не войдут.</p>
+          <textarea id="memory" rows="3" maxlength="2000" aria-label="Закреплённые факты" aria-describedby="memory-hint" placeholder="Например: меня зовут Андрей"></textarea>
+        </details>
+      </div>
+
+      <div class="device">
+        <div class="device-spec"><span class="device-icon" aria-hidden="true">GPU</span><div><strong>Radeon RX 6800</strong><small>Vulkan · 16 ГБ VRAM</small></div></div>
+        <label class="check-setting" for="kv-host">
+          <input type="checkbox" id="kv-host" aria-describedby="kv-hint" disabled> KV-кэш в ОЗУ
+        </label>
+        <p class="field-hint" id="kv-hint">Эксперимент: переносит около 22 МиБ, не увеличивает окно.</p>
+        <button class="unload" id="unload" type="button" disabled><svg class="icon"><use href="#i-power"/></svg> Выгрузить модель</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="model-heading">
+          <button class="icon-button open-sidebar" id="open-sidebar" type="button" aria-label="Параметры чата" aria-controls="sidebar" aria-expanded="false"><svg class="icon"><use href="#i-panel"/></svg></button>
+          <span class="model-name">Qwen4-35B-A3B</span>
+          <span class="quant-tag" title="Формат сжатия весов">E8</span>
+        </div>
+        <div class="engine-status" id="engine-status" data-state="unknown" role="status"><span class="status-dot"></span><span id="engine-label">Проверяем движок</span></div>
+      </header>
+
+      <div class="scroll-area" id="scroll-area">
+        <section class="welcome content-width" id="welcome" aria-labelledby="welcome-title">
+          <div class="hero">
+            <svg class="hero-art" viewBox="0 0 280 258" fill="none" aria-hidden="true">
+              <defs>
+                <pattern id="dot-grid" width="12" height="12" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".85" fill="#c5b9a9"/></pattern>
+                <radialGradient id="art-wash"><stop stop-color="#f1d1b9" stop-opacity=".54"/><stop offset="1" stop-color="#f9f7f2" stop-opacity="0"/></radialGradient>
+                <linearGradient id="lattice-face" x1="90" y1="58" x2="214" y2="201" gradientUnits="userSpaceOnUse"><stop stop-color="#f9e3d2"/><stop offset="1" stop-color="#eac1a5"/></linearGradient>
+              </defs>
+              <ellipse cx="158" cy="129" rx="119" ry="110" fill="url(#art-wash)"/>
+              <path d="M30 25h223v198H30z" fill="url(#dot-grid)" opacity=".65"/>
+              <g stroke="#b8a898" stroke-width=".9">
+                <circle cx="153" cy="122" r="96"/><circle cx="153" cy="122" r="75" stroke-dasharray="2 6"/>
+                <path d="M34 122h238M153 8v228" stroke-dasharray="2 5"/>
+                <path d="M55 40v12m-6-6h12m165 156v12m-6-6h12M239 58v12m-6-6h12M67 180v12m-6-6h12"/>
+              </g>
+              <g stroke="#aa522d" stroke-width="1.15" stroke-linejoin="round">
+                <path d="m153 48 65 39v70l-65 39-65-39V87Z" fill="url(#lattice-face)"/>
+                <path d="M88 87l65 37 65-37m-65 37v72M88 157l65-37 65 37m-65-109v72" opacity=".61"/>
+                <path d="m153 73 43 25v47l-43 26-43-26V98Zm-65 14 65 84 65-84m-65-39 43 97h-86Zm-65 70 65-84 65 84m-65 39 43-98h-86Z" opacity=".75"/>
+                <path d="M110 98 196 145m0-47-86 47" opacity=".55"/>
+                <g fill="#a54826"><circle cx="153" cy="48" r="3"/><circle cx="218" cy="87" r="3"/><circle cx="218" cy="157" r="3"/><circle cx="153" cy="196" r="3"/><circle cx="88" cy="157" r="3"/><circle cx="88" cy="87" r="3"/><circle cx="153" cy="122" r="3.3"/></g>
+              </g>
+              <g fill="#775443" font-family="monospace" font-size="9" letter-spacing="1.35"><text x="42" y="245">01 / E8 LATTICE</text><text x="224" y="245">LOCAL</text></g>
+            </svg>
+            <div class="hero-copy">
+              <p class="eyebrow hero-kicker"><span></span> На этом устройстве</p>
+              <h1 id="welcome-title">О чём<br>поговорим?</h1>
+              <p class="welcome-description">Задай вопрос, набросай идею или разберись с кодом. Запросы и ответы остаются здесь.</p>
+            </div>
+          </div>
+          <p class="eyebrow starters-label">Или начни с примера</p>
+          <div class="starters">
+            <button class="starter" type="button" data-prompt="Объясни простыми словами, почему на Земле бывают приливы и отливы.">
+              <svg class="icon starter-icon"><use href="#i-spark"/></svg><strong>Понять</strong><span>Почему бывают приливы?</span><svg class="icon starter-arrow"><use href="#i-right"/></svg>
+            </button>
+            <button class="starter" type="button" data-prompt="Придумай короткую фантастическую историю, которая начинается с находки на чердаке.">
+              <svg class="icon starter-icon"><use href="#i-write"/></svg><strong>Написать</strong><span>История о находке на чердаке</span><svg class="icon starter-arrow"><use href="#i-right"/></svg>
+            </button>
+            <button class="starter" type="button" data-prompt="Покажи на коротком примере Python, как отсортировать список словарей по одному полю.">
+              <svg class="icon starter-icon"><use href="#i-code"/></svg><strong>Разобрать код</strong><span>Сортировка словарей в Python</span><svg class="icon starter-arrow"><use href="#i-right"/></svg>
+            </button>
+          </div>
+        </section>
+        <section id="conversation" class="conversation content-width" aria-label="Переписка" hidden></section>
+      </div>
+
+      <footer class="composer-area">
+        <div class="content-width">
+          <div class="gpu-notice" id="gpu-notice" hidden>
+            <svg class="icon"><use href="#i-info"/></svg>
+            <p><strong>Видеокарта занята другим движком Qwen.</strong> Если открыт терминальный чат, введи в нём <code>exit</code>.</p>
+            <button class="text-button" id="refresh-status" type="button">Проверить</button>
+          </div>
+          <p class="error" id="error" role="alert" hidden></p>
+          <form id="composer">
+            <label for="message" class="sr-only">Сообщение для Qwen</label>
+            <textarea id="message" rows="2" maxlength="24000" placeholder="Напиши сообщение для Qwen…"></textarea>
+            <button class="send" id="send" type="submit" aria-label="Отправить сообщение" title="Отправить (Enter)" disabled><svg class="icon"><use href="#i-arrow"/></svg></button>
+          </form>
+          <div class="composer-meta"><span class="key-hint"><kbd>Enter</kbd> отправить <span>·</span> <kbd>Shift ↵</kbd> новая строка</span><span id="inline-budget"><svg class="icon"><use href="#i-shield"/></svg> Без облака</span></div>
+        </div>
+      </footer>
+    </main>
+  </div>
+</body>
+</html>

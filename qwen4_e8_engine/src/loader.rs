@@ -1,9 +1,11 @@
 use memmap2::Mmap;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+mod q8_pack;
 
 #[derive(Debug, Deserialize)]
 pub struct ModelIndex {
@@ -84,10 +86,11 @@ pub struct LoadedModel {
     pub slabs: Vec<VramSlab>,
     pub vram_loaded_bytes: u64,
     pub engram_mmap: Option<Mmap>,
+    pub packed_q8: HashSet<u64>,
 }
 
 impl LoadedModel {
-    pub fn load(dir: &Path, device: &wgpu::Device, queue: &wgpu::Queue, max_slab_bytes: u64) -> Result<Self, String> {
+    pub fn load(dir: &Path, device: &wgpu::Device, queue: &wgpu::Queue, max_slab_bytes: u64, pack_deltanet: bool) -> Result<Self, String> {
         let idx_path = dir.join("qwen4_e8.index.json");
         let idx_str = std::fs::read_to_string(&idx_path)
             .map_err(|e| format!("Failed to read {}: {e}", idx_path.display()))?;
@@ -109,6 +112,9 @@ impl LoadedModel {
 
         let mut slabs = Vec::new();
         let slab_cap = max_slab_bytes.max(64 * 1024 * 1024);
+        let packs = if pack_deltanet { q8_pack::deltanet(&index, slab_cap, total_size) } else { Vec::new() };
+        let mut packed_q8 = HashSet::new();
+        let mut pack_scratch = Vec::new();
         let mut offset = 0u64;
         while offset < total_size {
             let chunk = (total_size - offset).min(slab_cap);
@@ -140,6 +146,10 @@ impl LoadedModel {
                 );
                 break;
             }
+            for pack in packs.iter().filter(|p| (offset..offset + chunk).contains(&p.offset)) {
+                pack.write(&mut buf, offset, &mut pack_scratch);
+                packed_q8.insert(pack.offset);
+            }
             queue.write_buffer(&gpu_buf, 0, &buf);
             queue.submit(None);
             device.poll(wgpu::Maintain::Wait);
@@ -151,6 +161,9 @@ impl LoadedModel {
             offset += chunk;
         }
         let vram_loaded_bytes = offset;
+        if pack_deltanet {
+            eprintln!("[Load] Reordered {} DeltaNet Q8 tensors for vector loads", packed_q8.len());
+        }
 
         let eng_path = dir.join(&index.engram_table.file);
         let engram_mmap = if eng_path.exists() && eng_path.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
@@ -165,6 +178,7 @@ impl LoadedModel {
             slabs,
             vram_loaded_bytes,
             engram_mmap,
+            packed_q8,
         })
     }
 

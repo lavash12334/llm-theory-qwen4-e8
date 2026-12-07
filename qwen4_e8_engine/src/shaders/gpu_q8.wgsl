@@ -25,6 +25,8 @@ struct MultiMatvecOp {
 };
 
 @group(0) @binding(0) var<storage, read_write> state: array<f32>;
+// The tiled entry point alone uses the aligned view, with whole-vector stores.
+@group(0) @binding(0) var<storage, read_write> state4: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> fp_weights: array<u32>;
 @group(0) @binding(2) var<storage, read_write> argmax_out: array<u32>;
 @group(0) @binding(3) var<uniform> op: MatvecOp;
@@ -37,6 +39,8 @@ fn read_fp_f32(idx: u32) -> f32 {
 }
 
 @group(1) @binding(0) var<storage, read> slab0: array<u32>;
+// Only the packed entry point uses this aligned view.
+@group(1) @binding(0) var<storage, read> slab0_packed: array<vec4<u32>>;
 @group(1) @binding(1) var<storage, read> slab1: array<u32>;
 @group(1) @binding(2) var<storage, read> slab2: array<u32>;
 @group(1) @binding(3) var<storage, read> slab3: array<u32>;
@@ -55,6 +59,187 @@ fn read_slab_u32(slab: u32, word_idx: u32) -> u32 {
     }
 }
 
+override Q8_BATCH: u32 = 1u;
+override Q8_MERGED: bool = true;
+
+fn q8_dot4_ordered(w: vec4<f32>, x: vec4<f32>) -> f32 {
+    return w.x * x.x + w.y * x.y + w.z * x.z + w.w * x.w;
+}
+
+fn q8_tiled_accumulate(acc: vec4<f32>, sc: f32, word: u32, x0: vec4<f32>,
+    x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>) -> vec4<f32> {
+    let w = vec4<f32>(f32(i32(word << 24u) >> 24u),
+        f32(i32(word << 16u) >> 24u), f32(i32(word << 8u) >> 24u),
+        f32(i32(word) >> 24u)) * sc;
+    var sum = acc;
+    sum.x += q8_dot4_ordered(w, x0);
+    if (Q8_BATCH > 1u) { sum.y += q8_dot4_ordered(w, x1); }
+    if (Q8_BATCH > 2u) { sum.z += q8_dot4_ordered(w, x2); }
+    if (Q8_BATCH > 3u) { sum.w += q8_dot4_ordered(w, x3); }
+    return sum;
+}
+
+fn q8_tiled_step(acc: vec4<f32>, soff: u32, qword: u32, x0: vec4<f32>,
+    x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>) -> vec4<f32> {
+    let sc = unpack2x16float(read_slab_u16(0u, soff)).x;
+    return q8_tiled_accumulate(acc, sc, slab0[qword], x0, x1, x2, x3);
+}
+
+struct Q8Tile {
+    row: u32,
+    y: u32,
+    y_stride: u32,
+    scales: u32,
+    quants: u32,
+    x: u32,
+    cols: u32,
+};
+
+fn q8_tile(mg: u32) -> Q8Tile {
+    if (Q8_MERGED) {
+        var t_idx = 0u;
+        if (mop.n_targets > 1u && mg >= mop.row_starts.y) { t_idx = 1u; }
+        if (mop.n_targets > 2u && mg >= mop.row_starts.z) { t_idx = 2u; }
+        if (mop.n_targets > 3u && mg >= mop.row_starts.w) { t_idx = 3u; }
+        let m = mg - mop.row_starts[t_idx];
+        return Q8Tile(m, (mop.y_offs[t_idx] + m) >> 2u, BATCH_STRIDE >> 2u,
+            mop.scales[t_idx], mop.quants[t_idx], mop.x_off >> 2u, 2048u);
+    }
+    let stride = select(BATCH_STRIDE, LOGITS_STRIDE, op.y_off == OFF_LOGITS) >> 2u;
+    return Q8Tile(mg, (op.y_off + mg) >> 2u, stride, op.scales_off, op.quants_off, op.x_off >> 2u, op.k_cols);
+}
+
+// Direct-slab projections with four-row-aligned segments. Each logical
+// 64-lane group reuses four input values per token across four output rows,
+// without changing the dot's per-lane accumulation order.
+@compute @workgroup_size(128, 1, 1)
+fn q8_matvec_tiled(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let group = lid.x >> 6u;
+    let lane = lid.x & 63u;
+    let mg = (wid.x + wid.y * 65535u) * 8u + group * 4u;
+    let valid = mg < select(op.m_rows, mop.total_rows, Q8_MERGED);
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+    var tile: Q8Tile;
+    if (valid) {
+        tile = q8_tile(mg);
+        let sc_stride = tile.cols >> 4u;
+        let q_stride = tile.cols >> 2u;
+        let sc_off = tile.scales + tile.row * sc_stride;
+        let q_off = (tile.quants >> 2u) + tile.row * q_stride;
+        let w_idx = lane & 7u;
+        let blocks = tile.cols >> 5u;
+        let stride = BATCH_STRIDE >> 2u;
+        for (var b0 = 0u; b0 < blocks; b0 += 8u) {
+            let b = b0 + (lane >> 3u);
+            let off = tile.x + b * 8u + w_idx;
+            let x0 = state4[off];
+            var x1 = vec4<f32>(0.0);
+            var x2 = vec4<f32>(0.0);
+            var x3 = vec4<f32>(0.0);
+            if (Q8_BATCH > 1u) { x1 = state4[off + stride]; }
+            if (Q8_BATCH > 2u) { x2 = state4[off + 2u * stride]; }
+            if (Q8_BATCH > 3u) { x3 = state4[off + 3u * stride]; }
+            let sc = sc_off + b * 2u;
+            let qw = q_off + b * 8u + w_idx;
+            acc0 = q8_tiled_step(acc0, sc, qw, x0, x1, x2, x3);
+            acc1 = q8_tiled_step(acc1, sc + sc_stride, qw + q_stride, x0, x1, x2, x3);
+            acc2 = q8_tiled_step(acc2, sc + 2u * sc_stride, qw + 2u * q_stride, x0, x1, x2, x3);
+            acc3 = q8_tiled_step(acc3, sc + 3u * sc_stride, qw + 3u * q_stride, x0, x1, x2, x3);
+        }
+    }
+
+    q8_write_tile(group, lane, sg_size, valid, tile, acc0, acc1, acc2, acc3);
+}
+
+// Same lanes, block order and reduction as q8_matvec_tiled. The upload
+// packs one four-row vector per quant word and eight scale halves per pair
+// of blocks, so an invocation can load four rows with one aligned read.
+@compute @workgroup_size(128, 1, 1)
+fn q8_matvec_packed(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let group = lid.x >> 6u;
+    let lane = lid.x & 63u;
+    let mg = (wid.x + wid.y * 65535u) * 8u + group * 4u;
+    let valid = mg < select(op.m_rows, mop.total_rows, Q8_MERGED);
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+    var tile: Q8Tile;
+    if (valid) {
+        tile = q8_tile(mg);
+        let blocks = tile.cols >> 5u;
+        let tile_row = tile.row >> 2u;
+        let sc_off = (tile.scales >> 4u) + tile_row * (blocks >> 1u);
+        let q_off = (tile.quants >> 4u) + tile_row * (tile.cols >> 2u);
+        let w_idx = lane & 7u;
+        let stride = BATCH_STRIDE >> 2u;
+        for (var b0 = 0u; b0 < blocks; b0 += 8u) {
+            let b = b0 + (lane >> 3u);
+            let q = b * 8u + w_idx;
+            let off = tile.x + q;
+            let x0 = state4[off];
+            var x1 = vec4<f32>(0.0);
+            var x2 = vec4<f32>(0.0);
+            var x3 = vec4<f32>(0.0);
+            if (Q8_BATCH > 1u) { x1 = state4[off + stride]; }
+            if (Q8_BATCH > 2u) { x2 = state4[off + 2u * stride]; }
+            if (Q8_BATCH > 3u) { x3 = state4[off + 3u * stride]; }
+            let packed_scale = slab0_packed[sc_off + (b >> 1u)];
+            let s = select(packed_scale.xy, packed_scale.zw, (b & 1u) != 0u);
+            let scales = vec4(unpack2x16float(s.x), unpack2x16float(s.y));
+            let w = slab0_packed[q_off + q];
+            acc0 = q8_tiled_accumulate(acc0, scales.x, w.x, x0, x1, x2, x3);
+            acc1 = q8_tiled_accumulate(acc1, scales.y, w.y, x0, x1, x2, x3);
+            acc2 = q8_tiled_accumulate(acc2, scales.z, w.z, x0, x1, x2, x3);
+            acc3 = q8_tiled_accumulate(acc3, scales.w, w.w, x0, x1, x2, x3);
+        }
+    }
+
+    q8_write_tile(group, lane, sg_size, valid, tile, acc0, acc1, acc2, acc3);
+}
+
+fn q8_write_tile(group: u32, lane: u32, sg_size: u32, valid: bool, tile: Q8Tile,
+    acc0: vec4<f32>, acc1: vec4<f32>, acc2: vec4<f32>, acc3: vec4<f32>) {
+    var sum0 = sum_q8_subgroup(acc0, Q8_BATCH);
+    var sum1 = sum_q8_subgroup(acc1, Q8_BATCH);
+    var sum2 = sum_q8_subgroup(acc2, Q8_BATCH);
+    var sum3 = sum_q8_subgroup(acc3, Q8_BATCH);
+    if (sg_size == 32u) {
+        let base = group * 8u;
+        if ((lane & 31u) == 0u) {
+            let i = base + (lane >> 5u);
+            sg_red[i] = sum0;
+            sg_red[i + 2u] = sum1;
+            sg_red[i + 4u] = sum2;
+            sg_red[i + 6u] = sum3;
+        }
+        workgroupBarrier();
+        if (lane == 0u) {
+            sum0 = sg_red[base] + sg_red[base + 1u];
+            sum1 = sg_red[base + 2u] + sg_red[base + 3u];
+            sum2 = sg_red[base + 4u] + sg_red[base + 5u];
+            sum3 = sg_red[base + 6u] + sg_red[base + 7u];
+        }
+    }
+    if (lane == 0u && valid) {
+        state4[tile.y] = vec4<f32>(sum0.x, sum1.x, sum2.x, sum3.x);
+        if (Q8_BATCH > 1u) { state4[tile.y + tile.y_stride] = vec4<f32>(sum0.y, sum1.y, sum2.y, sum3.y); }
+        if (Q8_BATCH > 2u) { state4[tile.y + 2u * tile.y_stride] = vec4<f32>(sum0.z, sum1.z, sum2.z, sum3.z); }
+        if (Q8_BATCH > 3u) { state4[tile.y + 3u * tile.y_stride] = vec4<f32>(sum0.w, sum1.w, sum2.w, sum3.w); }
+    }
+}
+
 fn read_slab_u16(slab: u32, byte_off: u32) -> u32 {
     let w = read_slab_u32(slab, byte_off >> 2u);
     let shift = (byte_off & 2u) * 8u;
@@ -69,13 +254,18 @@ const OFF_LOGITS: u32 = 512000u;
 const LOGITS_STRIDE: u32 = 262144u;
 const OFF_BATCH_SIZE: u32 = 1560576u;
 
-// Give every batch lane and every row its own partial sum. Reusing a slot
-// immediately after a barrier lets wave 1 overwrite it before wave 0 reads it.
-fn reduce_q8(acc: vec4<f32>, bs: u32, lane: u32, sg_size: u32, row: u32) -> vec4<f32> {
+fn sum_q8_subgroup(acc: vec4<f32>, bs: u32) -> vec4<f32> {
     var sum = vec4<f32>(subgroupAdd(acc.x), 0.0, 0.0, 0.0);
     if (bs > 1u) { sum.y = subgroupAdd(acc.y); }
     if (bs > 2u) { sum.z = subgroupAdd(acc.z); }
     if (bs > 3u) { sum.w = subgroupAdd(acc.w); }
+    return sum;
+}
+
+// Give every batch lane and every row its own partial sum. Reusing a slot
+// immediately after a barrier lets wave 1 overwrite it before wave 0 reads it.
+fn reduce_q8(acc: vec4<f32>, bs: u32, lane: u32, sg_size: u32, row: u32) -> vec4<f32> {
+    var sum = sum_q8_subgroup(acc, bs);
     if (sg_size == 32u) {
         if (lane == 0u || lane == 32u) { sg_red[2u * row + (lane >> 5u)] = sum; }
         workgroupBarrier();

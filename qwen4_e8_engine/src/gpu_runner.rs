@@ -1,5 +1,10 @@
 mod csr_index;
+mod e8_med;
+mod routing;
 mod timing;
+
+pub(crate) use routing::RoutingStats;
+use routing::{RoutingProbe, ROUTE_WORDS, TARGET_LAYERS};
 
 use crate::loader::{ExpertMeta, LoadedModel, ModelIndex};
 use bytemuck::{Pod, Zeroable};
@@ -140,23 +145,48 @@ const OFF_PLE_V: u32 = 115792;            // 2048
 const BATCH_STRIDE: u32 = 128000;
 const OFF_LOGITS: u32 = 512000;           // 4 * 262144
 const OFF_BATCH_SIZE: u32 = 1560576;
-const STATE_TOTAL_F32: u64 = 1560592;
+const OFF_E8_PAIR_ROUTES: u32 = OFF_BATCH_SIZE + 16; // 16 f32 indices (gpu_e8.wgsl)
+const STATE_TOTAL_F32: u64 = OFF_E8_PAIR_ROUTES as u64 + 16;
 
 const OPS_STRIDE: u64 = 256;
 pub const MAX_BATCH: usize = 4;
 pub const MAX_SEQ: usize = 512;
+pub const STOP_TOKENS: [usize; 2] = [248044, 248046];
+const MTP_SHORTLIST_ROWS: usize = 32768;
 const MAX_SLABS: usize = 12;
 const KV_LAYER_FLOATS: u32 = 2 * MAX_SEQ as u32 * 512;
+const E8_DOWN_TILE_ROWS: u32 = 4;
+
+#[derive(Clone, Copy)]
+struct MoeDirect {
+    slab: usize,
+    is_high: bool,
+    tile_down: bool,
+}
+
+struct MoePipelines {
+    gate_up: wgpu::ComputePipeline,
+    down: wgpu::ComputePipeline,
+    down_tiled: Option<wgpu::ComputePipeline>,
+    pair: Option<[wgpu::ComputePipeline; 2]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Q8Layout {
+    RowMajor,
+    Tiled,
+    Packed,
+}
 
 #[derive(Clone, Copy)]
 enum OpCmd {
-    Q8Matvec { slot: u32, m: u32, slab: u32 },
-    Q8Multi { slot: u32, total_rows: u32, slab_group: usize },
+    Q8Matvec { slot: u32, m: u32, slab: u32, layout: Q8Layout },
+    Q8Multi { slot: u32, total_rows: u32, slab_group: usize, layout: Q8Layout },
     FpMatvec { slot: u32, m: u32 },
     Argmax { slot: u32 },
     Fwht { slot: u32, count: u32 },
-    MoeGateUp8 { slot: u32, m: u32 },
-    MoeDown8 { slot: u32, m: u32 },
+    MoeGateUp8 { slot: u32, m: u32, direct: Option<MoeDirect> },
+    MoeDown8 { slot: u32, m: u32, direct: Option<MoeDirect> },
     HcNormDiv { slot: u32 },
     SiluInplace { slot: u32, n: u32 },
     HcMix { slot: u32 },
@@ -176,12 +206,21 @@ enum OpCmd {
 
 struct MtpData {
     commands: Vec<OpCmd>,
+    head_start: usize,
+    shortlist_head: Vec<OpCmd>,
     kv_commands: Vec<OpCmd>,
     pre_fc_slot: (u32, LayerOp),
     fa_qk_slot: (u32, LayerOp),
     kv_slot: (u32, LayerOp),
     fa_gqa_slot: (u32, LayerOp),
     next_pos: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MtpPass {
+    Cache,
+    Draft,
+    ShortDraft,
 }
 
 pub struct GpuRunner {
@@ -195,11 +234,15 @@ pub struct GpuRunner {
     p_q8_1row: wgpu::ComputePipeline,
     p_q8_multi: wgpu::ComputePipeline,
     p_q8_multi_direct: wgpu::ComputePipeline,
+    p_q8_multi_tiled: Option<[wgpu::ComputePipeline; MAX_BATCH]>,
+    p_q8_matvec_tiled: Option<[wgpu::ComputePipeline; MAX_BATCH]>,
+    p_q8_packed: Option<[[wgpu::ComputePipeline; MAX_BATCH]; 2]>,
     p_fp: wgpu::ComputePipeline,
     p_argmax: wgpu::ComputePipeline,
     p_fwht: wgpu::ComputePipeline,
-    p_moe_gu: wgpu::ComputePipeline,
-    p_moe_dn: wgpu::ComputePipeline,
+    p_fwht_pair: Option<wgpu::ComputePipeline>,
+    p_moe: MoePipelines,
+    p_moe_direct: Option<[MoePipelines; 2]>,
     p_moe_reduce: wgpu::ComputePipeline,
     p_hc_norm: wgpu::ComputePipeline,
     p_silu: wgpu::ComputePipeline,
@@ -225,12 +268,14 @@ pub struct GpuRunner {
     ops_buf: wgpu::Buffer,
     argmax_buf: wgpu::Buffer,
     readback_buf: wgpu::Buffer,
+    routing_probe: Option<RoutingProbe>,
 
     bg_q8_0: wgpu::BindGroup,
     bg_q8_slabs: Vec<wgpu::BindGroup>,
     bg_e8_0: wgpu::BindGroup,
     bg_layers_0: wgpu::BindGroup,
     bg_slabs_1: wgpu::BindGroup,
+    bg_e8_direct_slabs: Vec<wgpu::BindGroup>,
 
     // Pre-compiled command schedule for 1 token
     commands: Vec<OpCmd>,
@@ -244,7 +289,7 @@ pub struct GpuRunner {
     ple_vocab_sizes: Vec<i64>,
     ple_offsets: Vec<i64>,
     ple_prev_tokens: [i64; 2],
-    ple_snap: [i64; 2],
+    ple_snaps: [[i64; 2]; MAX_BATCH - 1],
 
     mtp: Option<MtpData>,
 }
@@ -256,6 +301,8 @@ impl GpuRunner {
         queue: wgpu::Queue,
         bin_path: std::path::PathBuf,
         enable_mtp: bool,
+        trace_routing: bool,
+        kv_host: bool,
     ) -> Result<Self, String> {
         if model.slabs.is_empty() || model.slabs.len() > MAX_SLABS {
             return Err(format!("GpuRunner needs 1..={MAX_SLABS} VRAM slabs, got {}", model.slabs.len()));
@@ -363,13 +410,28 @@ impl GpuRunner {
         // 2) Pack expert metadata, Hadamard signs and packed CSR row offsets.
         let mut expert_metas: Vec<ExpertGpuMeta> = Vec::with_capacity(40 * 2 * 256);
         let mut expert_aux: Vec<u32> = Vec::new();
+        let e8_fast = std::env::var("QWEN4_E8_FAST");
+        let e8_direct = matches!(e8_fast.as_deref(), Ok("direct" | "all"));
+        let e8_med_lut = matches!(e8_fast.as_deref(), Ok("med" | "all"));
+        let e8_down_tile = std::env::var("QWEN4_E8_DOWN_TILE").as_deref() == Ok("1");
+        let e8_pair = std::env::var("QWEN4_E8_PAIR").as_deref() == Ok("1");
+        if e8_pair && !(e8_direct && e8_med_lut) {
+            return Err("QWEN4_E8_PAIR=1 requires QWEN4_E8_FAST=all".into());
+        }
+        if e8_med_lut {
+            // The shader addresses the digit table from the start of expert_aux.
+            expert_aux.extend(e8_med::digit_table());
+        }
         let mut signs_off_map: HashMap<String, u32> = HashMap::new();
         let mut is_high_map: HashMap<String, u32> = HashMap::new();
 
-        for l in 0..40usize {
+        for l in 0..TARGET_LAYERS {
             for proj in ["gate_up_proj", "down_proj"] {
                 let name = format!("model.language_model.layers.{l}.mlp.experts.{proj}");
                 let meta = model.index.tensors.get(&name).ok_or_else(|| format!("Missing {name}"))?;
+                if meta.experts.len() != 256 {
+                    return Err(format!("Expected 256 experts in {name}"));
+                }
                 is_high_map.insert(name.clone(), if meta.quant == "E8_HIGH" { 1 } else { 0 });
                 signs_off_map.insert(name.clone(), expert_aux.len() as u32);
                 expert_aux.extend(meta.hadamard_signs.iter().map(|&s| f32::from(s).to_bits()));
@@ -424,7 +486,7 @@ impl GpuRunner {
         });
         queue.write_buffer(&expert_aux_buf, 0, bytemuck::cast_slice(&expert_aux));
 
-        // 3) Allocate state, kv_cache (10 layers * 1024 * 512 * 2 * 4 = 40 MiB), linear_state (~66 MB)
+        // 3) Allocate working state, attention KV (20–22 MiB) and packed DeltaNet state.
         let state_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("state_buf"),
             size: STATE_TOTAL_F32 * 4,
@@ -432,10 +494,18 @@ impl GpuRunner {
             mapped_at_creation: false,
         });
         let kv_layers: u64 = if mtp_loaded.is_some() { 11 } else { 10 };
+        let mut kv_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        if kv_host {
+            // Vulkan wgpu-hal uses HOST_ACCESS | DOWNLOAD for a mappable
+            // buffer and prefers a non-device-local heap. Never map it during
+            // inference: the shaders read and write it in place over PCIe.
+            kv_usage |= wgpu::BufferUsages::MAP_READ;
+            eprintln!("[GPU] Host-visible KV: {} MiB (DeltaNet stays device-local)", kv_layers * 2);
+        }
         let kv_cache_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kv_cache"),
             size: kv_layers * u64::from(KV_LAYER_FLOATS) * 4, // 20-22 MiB
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: kv_usage,
             mapped_at_creation: false,
         });
         // linear_state: conv [30*3*8192] + ple_conv [9*8192] + ssm [30*32*128*128]
@@ -448,14 +518,14 @@ impl GpuRunner {
         });
         let linear_state_snap_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("linear_state_snap"),
-            size: linear_total_f32 * 2, // ~33.0 MB (f16)
+            size: linear_state_buf.size() * (MAX_BATCH - 1) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let top8_idx_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("top8_idx"),
-            size: 128, // 4 * 32 bytes
-            usage: wgpu::BufferUsages::STORAGE,
+            size: (ROUTE_WORDS * if trace_routing { TARGET_LAYERS } else { 1 } * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | if trace_routing { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() },
             mapped_at_creation: false,
         });
         let argmax_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -483,6 +553,26 @@ impl GpuRunner {
             ops_data.resize(start + OPS_STRIDE as usize, 0);
             ops_data[start..start + bytes.len()].copy_from_slice(bytes);
             slot
+        };
+
+        let emit_moe = |op: MoeOp, down: bool, ops_data: &mut Vec<u8>, commands: &mut Vec<OpCmd>| {
+            let start = op.tensor_base as usize;
+            let experts = &expert_metas[start..start + 256];
+            let slab = experts[0].slab_idx;
+            let is_high = op.is_high == 1;
+            let direct = (e8_direct && experts.iter().all(|em| em.slab_idx == slab)).then_some(MoeDirect {
+                slab: slab as usize,
+                is_high,
+                tile_down: down && is_high && op.k_cols == 512 && op.m_rows % E8_DOWN_TILE_ROWS == 0,
+            });
+            let slot = push_op(ops_data, bytemuck::bytes_of(&op));
+            let m = op.m_rows;
+            commands.push(OpCmd::Fwht { slot, count: if down { 8 } else { 1 } });
+            commands.push(if down {
+                OpCmd::MoeDown8 { slot, m, direct }
+            } else {
+                OpCmd::MoeGateUp8 { slot, m, direct }
+            });
         };
 
         let resolve_meta = |name: &str| -> Result<(&crate::loader::TensorMeta, Option<(u32, u32)>), String> {
@@ -520,7 +610,12 @@ impl GpuRunner {
                     aux_off: 0,
                 };
                 let slot = push_op(ops_data, bytemuck::bytes_of(&op));
-                commands.push(OpCmd::Q8Matvec { slot, m, slab: slab_idx });
+                let tiled = !do_silu && m >= 1024 && (m | x_off | y_off) % 4 == 0 && k % 256 == 0;
+                let layout = if slab_idx < mtp_slab_idx && model.packed_q8.contains(&meta.offset) {
+                    if !tiled { return Err(format!("Cannot use packed Q8 matvec for {name}")); }
+                    Q8Layout::Packed
+                } else if tiled { Q8Layout::Tiled } else { Q8Layout::RowMajor };
+                commands.push(OpCmd::Q8Matvec { slot, m, slab: slab_idx, layout });
             } else {
                 let fp_off = *fp_map.get(name).ok_or_else(|| format!("Missing fp {name}"))?;
                 let op = MatvecOp {
@@ -560,11 +655,13 @@ impl GpuRunner {
                 row_starts: [0; 4],
             };
             let mut slabs = [0; 4];
+            let mut packed = 0;
             for (idx, &(name, y_off)) in specs.iter().enumerate() {
                 let (meta, q8_loc) = resolve_meta(name)?;
                 let m = meta.shape[0] as u32;
                 let k = meta.shape[1] as u32;
                 let (slab_idx, loff) = q8_loc.ok_or_else(|| format!("{name} not in VRAM"))?;
+                packed += usize::from(slab_idx < mtp_slab_idx && model.packed_q8.contains(&meta.offset));
                 if idx == 0 { slabs.fill(slab_idx); }
                 else if mop.k_cols != k { return Err(format!("Projection width mismatch for {name}")); }
                 slabs[idx] = slab_idx;
@@ -585,8 +682,16 @@ impl GpuRunner {
                 }
             };
             let total_rows = mop.total_rows;
+            let tiled = slab_group < MAX_SLABS && mop.k_cols == 2048
+                && x_off % 4 == 0 && mop.m_rows.iter().chain(&mop.y_offs).all(|x| x % 4 == 0);
+            let layout = if packed > 0 {
+                if !tiled || packed != specs.len() {
+                    return Err(format!("Incompatible packed Q8 projection at {}", specs[0].0));
+                }
+                Q8Layout::Packed
+            } else if tiled { Q8Layout::Tiled } else { Q8Layout::RowMajor };
             let slot = push_op(ops_data, bytemuck::bytes_of(&mop));
-            commands.push(OpCmd::Q8Multi { slot, total_rows, slab_group });
+            commands.push(OpCmd::Q8Multi { slot, total_rows, slab_group, layout });
             Ok(())
         };
 
@@ -620,7 +725,7 @@ impl GpuRunner {
         let ssm_base_off: u32 = 30 * 3 * 8192 + 9 * 8192;
 
         let mut pending_add: Option<(u32, u32)> = None;
-        for l in 0..40usize {
+        for l in 0..TARGET_LAYERS {
             if l == 1 && model.engram_mmap.is_some() {
                 if let Some((out_off, inj_off)) = pending_add.take() {
                     let sha = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
@@ -751,14 +856,17 @@ impl GpuRunner {
             commands.push(OpCmd::ShScale { slot: s_shsc });
 
             emit_matvec(&format!("{pm}.gate.weight"), OFF_MIXED_X, OFF_ROUTER_LOGITS, &mut ops_data, &mut commands)?;
+            // With the oracle probe, retain the choices from all target layers.
+            // The router and both expert passes must refer to the same slot.
+            let route_off = if trace_routing { (l * ROUTE_WORDS) as u32 } else { 0 };
             let s_rt = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
-                p0: OFF_ROUTER_LOGITS, p1: OFF_TOP8_W, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0,
+                p0: OFF_ROUTER_LOGITS, p1: OFF_TOP8_W, p2: route_off, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0,
             }));
             commands.push(OpCmd::RouterTopk8 { slot: s_rt });
 
             let gu_name = format!("{pm}.experts.gate_up_proj");
             let dn_name = format!("{pm}.experts.down_proj");
-            let s_gu = push_op(&mut ops_data, bytemuck::bytes_of(&MoeOp {
+            emit_moe(MoeOp {
                 tensor_base: ((l * 2) * 256) as u32,
                 m_rows: 1024,
                 k_cols: 2048,
@@ -768,19 +876,17 @@ impl GpuRunner {
                 x_rot_off: OFF_X_ROT,
                 y_off: OFF_MOE_GU,
                 sh_out_off: OFF_SH_OUT,
-                top8_idx_off: 0,
+                top8_idx_off: route_off,
                 top8_w_off: OFF_TOP8_W,
                 sub_gain_low: 0.60,
-            }));
-            commands.push(OpCmd::Fwht { slot: s_gu, count: 1 });
-            commands.push(OpCmd::MoeGateUp8 { slot: s_gu, m: 1024 });
+            }, false, &mut ops_data, &mut commands);
 
             let s_sw8 = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
                 p0: OFF_MOE_GU, p1: OFF_MOE_ACT, p2: 512, p3: 1024, p4: 0, p5: 0, p6: 0, p7: 0,
             }));
             commands.push(OpCmd::Swiglu8 { slot: s_sw8 });
 
-            let s_dn = push_op(&mut ops_data, bytemuck::bytes_of(&MoeOp {
+            emit_moe(MoeOp {
                 tensor_base: ((l * 2 + 1) * 256) as u32,
                 m_rows: 2048,
                 k_cols: 512,
@@ -790,12 +896,10 @@ impl GpuRunner {
                 x_rot_off: OFF_X_ROT,
                 y_off: OFF_MLP_OUT,
                 sh_out_off: OFF_SH_OUT,
-                top8_idx_off: 0,
+                top8_idx_off: route_off,
                 top8_w_off: OFF_TOP8_W,
                 sub_gain_low: 0.60,
-            }));
-            commands.push(OpCmd::Fwht { slot: s_dn, count: 8 });
-            commands.push(OpCmd::MoeDown8 { slot: s_dn, m: 2048 });
+            }, true, &mut ops_data, &mut commands);
 
             pending_add = Some((OFF_MLP_OUT, OFF_INJ));
         }
@@ -915,36 +1019,61 @@ impl GpuRunner {
             // Both projections read the GPU router's selected expert IDs directly.
             let gu_name = format!("{pm}.experts.gate_up_proj");
             let dn_name = format!("{pm}.experts.down_proj");
-            let s_gu = push_op(&mut ops_data, bytemuck::bytes_of(&MoeOp {
+            emit_moe(MoeOp {
                 tensor_base: mtp_expert_base,
                 m_rows: 1024, k_cols: 2048,
                 is_high: is_high_map[&gu_name],
                 signs_off: signs_off_map[&gu_name],
                 x_off: OFF_MIXED_X, x_rot_off: OFF_X_ROT, y_off: OFF_MOE_GU, sh_out_off: OFF_SH_OUT,
                 top8_idx_off: 0, top8_w_off: OFF_TOP8_W, sub_gain_low: 0.60,
-            }));
-            mtp_cmds.push(OpCmd::Fwht { slot: s_gu, count: 1 });
-            mtp_cmds.push(OpCmd::MoeGateUp8 { slot: s_gu, m: 1024 });
+            }, false, &mut ops_data, &mut mtp_cmds);
             let s_sw8 = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
                 p0: OFF_MOE_GU, p1: OFF_MOE_ACT, p2: 512, p3: 1024, p4: 0, p5: 0, p6: 0, p7: 0,
             }));
             mtp_cmds.push(OpCmd::Swiglu8 { slot: s_sw8 });
-            let s_dn = push_op(&mut ops_data, bytemuck::bytes_of(&MoeOp {
+            emit_moe(MoeOp {
                 tensor_base: mtp_expert_base + 256,
                 m_rows: 2048, k_cols: 512,
                 is_high: is_high_map[&dn_name],
                 signs_off: signs_off_map[&dn_name],
                 x_off: OFF_MOE_ACT, x_rot_off: OFF_X_ROT, y_off: OFF_MLP_OUT, sh_out_off: OFF_SH_OUT,
                 top8_idx_off: 0, top8_w_off: OFF_TOP8_W, sub_gain_low: 0.60,
-            }));
-            mtp_cmds.push(OpCmd::Fwht { slot: s_dn, count: 8 });
-            mtp_cmds.push(OpCmd::MoeDown8 { slot: s_dn, m: 2048 });
+            }, true, &mut ops_data, &mut mtp_cmds);
             emit_hc("mtp.hyper_connection_mixer", false, Some((OFF_MLP_OUT, OFF_INJ)), &mut ops_data, &mut mtp_cmds)?;
+            let mtp_head_start = mtp_cmds.len();
             emit_matvec("lm_head.weight", OFF_MIXED_X, OFF_LOGITS, &mut ops_data, &mut mtp_cmds)?;
             mtp_cmds.push(OpCmd::Argmax { slot: s_am });
 
+            // Only recursive draft steps use the small vocabulary. Keep the
+            // full head on the first draft and all target verification lanes.
+            let (head_meta, head_loc) = resolve_meta("lm_head.weight")?;
+            let (slab, head_off) = head_loc.ok_or("MTP shortlist requires Q8_0 lm_head")?;
+            let k = head_meta.shape[1] as u32;
+            let mut shortlist_head = Vec::with_capacity(2 + STOP_TOKENS.len());
+            let mut row = 0u32;
+            let ranges = std::iter::once((0, MTP_SHORTLIST_ROWS)).chain(STOP_TOKENS.map(|id| (id, 1)));
+            for (start, rows) in ranges {
+                if start + rows > lm_m as usize { return Err("MTP shortlist exceeds vocabulary".into()); }
+                let m = rows as u32;
+                let start = start as u32;
+                let slot = push_op(&mut ops_data, bytemuck::bytes_of(&MatvecOp {
+                    slab_idx: slab,
+                    scales_off: head_off + start * (k / 32) * 2,
+                    quants_off: head_off + head_meta.scales_nbytes as u32 + start * k,
+                    m_rows: m, k_cols: k, x_off: OFF_MIXED_X, y_off: OFF_LOGITS + row, aux_off: 0,
+                }));
+                let tiled = m == MTP_SHORTLIST_ROWS as u32 && k % 256 == 0;
+                let layout = if tiled { Q8Layout::Tiled } else { Q8Layout::RowMajor };
+                shortlist_head.push(OpCmd::Q8Matvec { slot, m, slab, layout });
+                row += m;
+            }
+            let slot = push_op(&mut ops_data, bytemuck::bytes_of(&MatvecOp {
+                slab_idx: 0, scales_off: 0, quants_off: 0, m_rows: row,
+                k_cols: 0, x_off: OFF_LOGITS, y_off: 0, aux_off: 0,
+            }));
+            shortlist_head.push(OpCmd::Argmax { slot });
             Some(MtpData {
-                commands: mtp_cmds, kv_commands: kv_cmds,
+                commands: mtp_cmds, head_start: mtp_head_start, shortlist_head, kv_commands: kv_cmds,
                 pre_fc_slot: (s_pre, pre_fc), fa_qk_slot: (s_mqk, mqk_op),
                 kv_slot: (s_kv, kv_op), fa_gqa_slot: (s_mgqa, mgqa_op), next_pos: 0,
             })
@@ -1063,6 +1192,21 @@ impl GpuRunner {
             layout: &bgl_slabs_1,
             entries: &slab_bg_entries,
         });
+        let bg_e8_direct_slabs = if e8_direct {
+            slab_bg_entries.iter().map(|slab| {
+                // Specialization reads only binding 0. Keep the same layout
+                // for the unspecialized path, FWHT, and down reduction.
+                let mut entries = slab_bg_entries.clone();
+                entries[0].resource = slab.resource.clone();
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_e8_direct_slabs"),
+                    layout: &bgl_slabs_1,
+                    entries: &entries,
+                })
+            }).collect()
+        } else {
+            Vec::new()
+        };
         let bg_q8_slabs = q8_slab_groups.iter().map(|slabs| {
             let entries = std::array::from_fn::<_, 4, _>(|i| wgpu::BindGroupEntry {
                 binding: i as u32,
@@ -1100,7 +1244,7 @@ impl GpuRunner {
         let m_e8 = device.create_shader_module(wgpu::include_wgsl!("shaders/gpu_e8.wgsl"));
         let m_ly = device.create_shader_module(wgpu::include_wgsl!("shaders/gpu_layers.wgsl"));
 
-        let mk_with = |layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str, compilation_options| {
+        let mk_with = |layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str, compilation_options: wgpu::PipelineCompilationOptions<'_>| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(layout),
@@ -1140,11 +1284,57 @@ impl GpuRunner {
         let p_q8_1row = mk_direct("q8_matvec_1row");
         let p_q8_multi = mk(&pl_q8, &m_q8, "q8_matvec_multi");
         let p_q8_multi_direct = mk_direct("q8_matvec_multi");
+        let q8_tiled = std::env::var("QWEN4_Q8_TILED");
+        let mk_tiled = |entry, merged: bool| {
+            std::array::from_fn(|i| mk_with(&pl_q8, &m_q8, entry, wgpu::PipelineCompilationOptions {
+                constants: &HashMap::from([
+                    ("Q8_DIRECT_SLAB".to_owned(), 1.0),
+                    ("Q8_BATCH".to_owned(), (i + 1) as f64),
+                    ("Q8_MERGED".to_owned(), f64::from(u8::from(merged))),
+                ]),
+                ..Default::default()
+            }))
+        };
+        let p_q8_multi_tiled = matches!(q8_tiled.as_deref(), Ok("1" | "all")).then(|| mk_tiled("q8_matvec_tiled", true));
+        let p_q8_matvec_tiled = (q8_tiled.as_deref() == Ok("all")).then(|| mk_tiled("q8_matvec_tiled", false));
+        let p_q8_packed = (!model.packed_q8.is_empty()).then(|| {
+            [mk_tiled("q8_matvec_packed", false), mk_tiled("q8_matvec_packed", true)]
+        });
         let p_fp = mk(&pl_q8_aux, &m_q8, "fp_matvec_state");
         let p_argmax = mk(&pl_q8_aux, &m_q8, "argmax_state");
         let p_fwht = mk(&pl_e8, &m_e8, "fwht_batch");
-        let p_moe_gu = mk(&pl_e8, &m_e8, "e8_moe_gate_up_8");
-        let p_moe_dn = mk(&pl_e8, &m_e8, "e8_moe_down_8");
+        let p_fwht_pair = e8_pair.then(|| mk_with(&pl_e8, &m_e8, "fwht_batch", wgpu::PipelineCompilationOptions {
+            constants: &HashMap::from([("E8_PAIR_ROUTES".to_owned(), 1.0)]),
+            ..Default::default()
+        }));
+        let e8_shuffle = std::env::var("QWEN4_E8_SHUFFLE").as_deref() == Ok("1");
+        let mk_moe = |direct: bool, quant_mode: u32| {
+            let constants = HashMap::from([
+                ("E8_SHUFFLE_REDUCE".to_owned(), f64::from(u8::from(e8_shuffle))),
+                ("E8_DIRECT_SLAB".to_owned(), f64::from(u8::from(direct))),
+                ("E8_QUANT_MODE".to_owned(), f64::from(quant_mode)),
+                ("E8_MED_LUT".to_owned(), f64::from(u8::from(e8_med_lut))),
+            ]);
+            let mk_e8 = |entry| mk_with(&pl_e8, &m_e8, entry, wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                ..Default::default()
+            });
+            MoePipelines {
+                gate_up: mk_e8("e8_moe_gate_up_8"),
+                down: mk_e8("e8_moe_down_8"),
+                down_tiled: (e8_down_tile && direct && quant_mode == 1).then(|| mk_e8("e8_moe_down_high_tile4")),
+                pair: (e8_pair && direct).then(|| std::array::from_fn(|i| {
+                    let mut constants = constants.clone();
+                    constants.insert("E8_PAIR_DOWN".to_owned(), i as f64);
+                    mk_with(&pl_e8, &m_e8, "e8_moe_pair_8", wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        ..Default::default()
+                    })
+                })),
+            }
+        };
+        let p_moe = mk_moe(false, 0);
+        let p_moe_direct = e8_direct.then(|| [mk_moe(true, 2), mk_moe(true, 1)]);
         let p_moe_reduce = mk(&pl_e8, &m_e8, "moe_reduce_8");
         let p_hc_norm = mk(&pl_layers, &m_ly, "hc_norm_div");
         let p_silu = mk(&pl_layers, &m_ly, "silu_inplace");
@@ -1161,6 +1351,7 @@ impl GpuRunner {
         let p_sh_scale = mk(&pl_layers, &m_ly, "sh_scale");
         let p_mtp_pre_fc = mk(&pl_layers, &m_ly, "mtp_pre_fc");
         let p_mtp_hidden = mk_direct("q8_mtp_hidden");
+        let routing_probe = trace_routing.then(|| RoutingProbe::new(&device, &model.index, top8_idx_buf)).transpose()?;
 
         Ok(Self {
             model,
@@ -1171,11 +1362,15 @@ impl GpuRunner {
             p_q8_1row,
             p_q8_multi,
             p_q8_multi_direct,
+            p_q8_multi_tiled,
+            p_q8_matvec_tiled,
+            p_q8_packed,
             p_fp,
             p_argmax,
             p_fwht,
-            p_moe_gu,
-            p_moe_dn,
+            p_fwht_pair,
+            p_moe,
+            p_moe_direct,
             p_moe_reduce,
             p_hc_norm,
             p_silu,
@@ -1199,11 +1394,13 @@ impl GpuRunner {
             ops_buf,
             argmax_buf,
             readback_buf,
+            routing_probe,
             bg_q8_0,
             bg_q8_slabs,
             bg_e8_0,
             bg_layers_0,
             bg_slabs_1,
+            bg_e8_direct_slabs,
             commands,
             head_start,
             fa_qk_slots,
@@ -1212,7 +1409,7 @@ impl GpuRunner {
             ple_vocab_sizes,
             ple_offsets,
             ple_prev_tokens: [248044; 2],
-            ple_snap: [248044; 2],
+            ple_snaps: [[248044; 2]; MAX_BATCH - 1],
             mtp,
         })
     }
@@ -1222,7 +1419,6 @@ impl GpuRunner {
         enc.clear_buffer(&self.linear_state_buf, 0, None);
         self.queue.submit(Some(enc.finish()));
         self.ple_prev_tokens = [248044; 2];
-        self.ple_snap = self.ple_prev_tokens;
         if let Some(mtp) = self.mtp.as_mut() {
             // KV caches only read the written prefix; stale entries are never visible.
             mtp.next_pos = 0;
@@ -1285,13 +1481,41 @@ impl GpuRunner {
         self.mtp.is_some()
     }
 
+    fn dispatch_experts(&self, cp: &mut wgpu::ComputePass, slot: u32, m: u32, bs: u32, direct: Option<MoeDirect>, down: bool) {
+        let (pipes, slabs) = match (direct, &self.p_moe_direct) {
+            (Some(d), Some(p)) => (&p[usize::from(d.is_high)], &self.bg_e8_direct_slabs[d.slab]),
+            _ => (&self.p_moe, &self.bg_slabs_1),
+        };
+        let tiled = pipes.down_tiled.as_ref().filter(|_| direct.is_some_and(|d| d.tile_down));
+        let pair = pipes.pair.as_ref().filter(|_| bs == 2);
+        let (pipeline, rows_per_group) = match (down, pair, tiled) {
+            (_, Some(p), _) => (&p[usize::from(down)], 1),
+            (true, _, Some(p)) => (p, E8_DOWN_TILE_ROWS),
+            (true, _, None) => (&pipes.down, 1),
+            (false, _, _) => (&pipes.gate_up, 1),
+        };
+        cp.set_pipeline(pipeline);
+        cp.set_bind_group(0, &self.bg_e8_0, &[slot * OPS_STRIDE as u32]);
+        cp.set_bind_group(1, slabs, &[]);
+        cp.dispatch_workgroups(m / rows_per_group, 8, bs);
+    }
+
     fn encode_cmds(&self, cp: &mut wgpu::ComputePass, cmds: &[OpCmd], bs: u32) {
         for &cmd in cmds {
             match cmd {
-                OpCmd::Q8Matvec { slot, m, slab } => {
+                OpCmd::Q8Matvec { slot, m, slab, layout } => {
                     cp.set_bind_group(0, &self.bg_q8_0, &[slot * OPS_STRIDE as u32, 0]);
                     cp.set_bind_group(1, &self.bg_q8_slabs[slab as usize], &[]);
-                    if m <= 8192 {
+                    let tile = match layout {
+                        Q8Layout::Packed => Some(&self.p_q8_packed.as_ref().unwrap()[0]),
+                        Q8Layout::Tiled => self.p_q8_matvec_tiled.as_ref(),
+                        Q8Layout::RowMajor => None,
+                    };
+                    if let Some(p) = tile {
+                        cp.set_pipeline(&p[bs as usize - 1]);
+                        let n_wg = m.div_ceil(8);
+                        cp.dispatch_workgroups(n_wg.min(65535), n_wg.div_ceil(65535), 1);
+                    } else if m <= 8192 {
                         cp.set_pipeline(&self.p_q8_1row);
                         cp.dispatch_workgroups(m, 1, 1);
                     } else {
@@ -1300,12 +1524,21 @@ impl GpuRunner {
                         cp.dispatch_workgroups(n_wg.min(65535), (n_wg + 65534) / 65535, 1);
                     }
                 }
-                OpCmd::Q8Multi { slot, total_rows, slab_group } => {
-                    let pipeline = if slab_group < MAX_SLABS { &self.p_q8_multi_direct } else { &self.p_q8_multi };
+                OpCmd::Q8Multi { slot, total_rows, slab_group, layout } => {
+                    let tile = match layout {
+                        Q8Layout::Packed => Some(&self.p_q8_packed.as_ref().unwrap()[1]),
+                        Q8Layout::Tiled => self.p_q8_multi_tiled.as_ref(),
+                        Q8Layout::RowMajor => None,
+                    };
+                    let (pipeline, rows_per_group) = match tile {
+                        Some(p) => (&p[bs as usize - 1], 8),
+                        _ if slab_group < MAX_SLABS => (&self.p_q8_multi_direct, 16),
+                        _ => (&self.p_q8_multi, 16),
+                    };
                     cp.set_pipeline(pipeline);
                     cp.set_bind_group(0, &self.bg_q8_0, &[0, slot * OPS_STRIDE as u32]);
                     cp.set_bind_group(1, &self.bg_q8_slabs[slab_group], &[]);
-                    let n_wg = (total_rows + 15) / 16;
+                    let n_wg = total_rows.div_ceil(rows_per_group);
                     let wx = n_wg.min(65535);
                     let wy = (n_wg + 65534) / 65535;
                     cp.dispatch_workgroups(wx, wy, 1);
@@ -1321,26 +1554,20 @@ impl GpuRunner {
                     cp.dispatch_workgroups(1, bs, 1);
                 }
                 OpCmd::Fwht { slot, count } => {
-                    cp.set_pipeline(&self.p_fwht);
+                    // The gate FWHT is after the router and before either
+                    // projection. The down FWHT must not replace the map.
+                    let pair = self.p_fwht_pair.as_ref().filter(|_| bs == 2 && count == 1);
+                    cp.set_pipeline(pair.unwrap_or(&self.p_fwht));
                     cp.set_bind_group(0, &self.bg_e8_0, &[slot * OPS_STRIDE as u32]);
                     cp.set_bind_group(1, &self.bg_slabs_1, &[]);
                     cp.dispatch_workgroups(count, bs, 1);
                 }
-                OpCmd::MoeGateUp8 { slot, m } => {
-                    cp.set_pipeline(&self.p_moe_gu);
-                    cp.set_bind_group(0, &self.bg_e8_0, &[slot * OPS_STRIDE as u32]);
-                    cp.set_bind_group(1, &self.bg_slabs_1, &[]);
-                    cp.dispatch_workgroups(m, 8, bs);
+                OpCmd::MoeGateUp8 { slot, m, direct } => {
+                    self.dispatch_experts(cp, slot, m, bs, direct, false);
                 }
-                OpCmd::MoeDown8 { slot, m } => {
-                    cp.set_pipeline(&self.p_moe_dn);
-                    cp.set_bind_group(0, &self.bg_e8_0, &[slot * OPS_STRIDE as u32]);
-                    cp.set_bind_group(1, &self.bg_slabs_1, &[]);
-                    cp.dispatch_workgroups(m, 8, bs);
-
+                OpCmd::MoeDown8 { slot, m, direct } => {
+                    self.dispatch_experts(cp, slot, m, bs, direct, true);
                     cp.set_pipeline(&self.p_moe_reduce);
-                    cp.set_bind_group(0, &self.bg_e8_0, &[slot * OPS_STRIDE as u32]);
-                    cp.set_bind_group(1, &self.bg_slabs_1, &[]);
                     cp.dispatch_workgroups((m + 255) / 256, bs, 1);
                 }
                 OpCmd::HcNormDiv { slot } => {
@@ -1444,11 +1671,13 @@ impl GpuRunner {
     /// MTP row t uses target hidden[t] and the embedding of token[t+1]. For
     /// cache-only steps the lower scratch lanes are overwritten, but any source
     /// lanes at or above tokens.len() remain available for the next draft.
-    fn run_mtp(&mut self, tokens: &[usize], pos: usize, src_lane: usize, draft: bool) {
+    fn run_mtp(&mut self, tokens: &[usize], pos: usize, src_lane: usize, pass: MtpPass) {
         let mtp = self.mtp.as_ref().expect("MTP weights are not loaded");
         let bs = tokens.len();
         assert!(bs != 0 && src_lane + bs <= MAX_BATCH && pos + bs <= MAX_SEQ);
         assert_eq!(pos, mtp.next_pos, "MTP KV prefix must be contiguous");
+        let draft = pass != MtpPass::Cache;
+        assert!(!draft || bs == 1);
 
         for (b, &token_id) in tokens.iter().enumerate() {
             let emb = self.embed_token(token_id);
@@ -1472,8 +1701,14 @@ impl GpuRunner {
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut cp = enc.begin_compute_pass(&Default::default());
-            let cmds = if draft { &mtp.commands } else { &mtp.kv_commands };
-            self.encode_cmds(&mut cp, cmds, bs as u32);
+            match pass {
+                MtpPass::Cache => self.encode_cmds(&mut cp, &mtp.kv_commands, bs as u32),
+                MtpPass::Draft => self.encode_cmds(&mut cp, &mtp.commands, 1),
+                MtpPass::ShortDraft => {
+                    self.encode_cmds(&mut cp, &mtp.commands[..mtp.head_start], 1);
+                    self.encode_cmds(&mut cp, &mtp.shortlist_head, 1);
+                }
+            }
         }
         if draft {
             enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.readback_buf, 0, (bs * 4) as u64);
@@ -1485,30 +1720,46 @@ impl GpuRunner {
     /// Populate the MTP attention prefix without computing Q, MoE or logits.
     pub fn mtp_cache_gpu(&mut self, tokens: &[usize], pos: usize, src_lane: usize) {
         if !tokens.is_empty() {
-            self.run_mtp(tokens, pos, src_lane, false);
+            self.run_mtp(tokens, pos, src_lane, MtpPass::Cache);
         }
     }
 
-    /// Draft the successor of token_id and commit token_id's MTP KV row.
-    pub fn mtp_draft_gpu(&mut self, token_id: usize, pos: usize, src_lane: usize) -> usize {
-        self.run_mtp(&[token_id], pos, src_lane, true);
-        self.read_argmax(1)[0]
+    /// The first row uses real target hidden; deeper rows use the draft block's
+    /// own pre-mixer hidden in lane 0. Only the first KV row is authoritative.
+    pub fn mtp_draft_gpu(&mut self, mut token: usize, pos: usize, src_lane: usize, out: &mut [usize]) -> usize {
+        assert!(!out.is_empty());
+        let mut count = 0;
+        for (i, proposal) in out.iter_mut().enumerate() {
+            let (lane, pass) = if i == 0 { (src_lane, MtpPass::Draft) } else { (0, MtpPass::ShortDraft) };
+            self.run_mtp(&[token], pos + i, lane, pass);
+            let id = self.read_argmax(1)[0];
+            token = if i != 0 && id >= MTP_SHORTLIST_ROWS { STOP_TOKENS[id - MTP_SHORTLIST_ROWS] } else { id };
+            *proposal = token;
+            count += 1;
+            if STOP_TOKENS.contains(&token) { break; }
+        }
+        // Teacher-forced cache writes after verification replace the tentative
+        // suffix before it is visible again, even when a draft was accepted.
+        self.mtp.as_mut().unwrap().next_pos = pos + 1;
+        count
     }
 
-    /// Restore recurrent state and CPU Engram history to after lane 0.
-    pub fn restore_linear_snap(&mut self) {
+    /// Restore the packed recurrent state and CPU Engram history after the last
+    /// accepted lane. Its target hidden and prefix KV already exist in place.
+    pub fn restore_linear_snap(&mut self, lane: usize) {
         let mut enc = self.device.create_command_encoder(&Default::default());
         let sz = self.linear_state_buf.size();
-        enc.copy_buffer_to_buffer(&self.linear_state_snap_buf, 0, &self.linear_state_buf, 0, sz);
+        enc.copy_buffer_to_buffer(&self.linear_state_snap_buf, lane as u64 * sz, &self.linear_state_buf, 0, sz);
         self.queue.submit(Some(enc.finish()));
-        self.ple_prev_tokens = self.ple_snap;
+        self.ple_prev_tokens = self.ple_snaps[lane];
     }
 
     fn forward_batch(&mut self, tokens: &[usize], pos: usize, save_snap: bool, logits: bool, timing: Option<&ForwardTiming>) -> Vec<usize> {
         let bs = tokens.len();
         assert!((1..=MAX_BATCH).contains(&bs) && pos + bs <= MAX_SEQ);
         debug_assert!(logits || timing.is_none());
-        let control = [bs as f32, u32::from(save_snap) as f32];
+        let snap_count = if save_snap { bs - 1 } else { 0 };
+        let control = [bs as f32, snap_count as f32];
         self.queue.write_buffer(&self.state_buf, u64::from(OFF_BATCH_SIZE) * 4, bytemuck::cast_slice(&control));
 
         for (b, &token_id) in tokens.iter().enumerate() {
@@ -1522,8 +1773,8 @@ impl GpuRunner {
                 let engram = self.lookup_engram_2048(token_id);
                 self.queue.write_buffer(&self.state_buf, (b_off + OFF_PLE_EMB as u64) * 4, bytemuck::cast_slice(&engram));
             }
-            if b == 0 && save_snap {
-                self.ple_snap = self.ple_prev_tokens;
+            if b < snap_count {
+                self.ple_snaps[b] = self.ple_prev_tokens;
             }
         }
 
@@ -1558,6 +1809,7 @@ impl GpuRunner {
         }
         if logits {
             enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.readback_buf, 0, (bs * 4) as u64);
+            if let Some(probe) = &self.routing_probe { probe.encode_copy(&mut enc); }
         }
         if let Some(timing) = timing {
             timing.resolve(&mut enc);
@@ -1571,9 +1823,13 @@ impl GpuRunner {
         self.forward_batch(tokens, pos, false, logits, None)
     }
 
-    /// Verify speculative tokens and keep a checkpoint after the first lane.
+    /// Verify speculative tokens and keep a checkpoint for each proper prefix.
     pub fn verify_batch_gpu(&mut self, tokens: &[usize], pos: usize) -> Vec<usize> {
         self.forward_batch(tokens, pos, tokens.len() > 1, true, None)
+    }
+
+    pub(crate) fn collect_routing(&self, batch: usize, stats: &mut RoutingStats) -> Result<(), String> {
+        self.routing_probe.as_ref().ok_or("Oracle router probe is not enabled")?.collect(&self.device, batch, stats)
     }
 
     /// Run ALL 40 layers + lm_head + argmax in ONE GPU submit!
@@ -1646,10 +1902,11 @@ impl GpuRunner {
             for step in 0..n_steps {
                 let pos = prompt.len() + step;
                 let tm = Instant::now();
-                let draft = self.mtp_draft_gpu(next_tok, pos - 1, 0);
+                let mut draft = [0];
+                self.mtp_draft_gpu(next_tok, pos - 1, 0, &mut draft);
                 total_ms += tm.elapsed().as_secs_f64() * 1000.0;
                 let actual = self.forward_token_gpu(next_tok, pos);
-                if draft == actual { hits += 1; }
+                if draft[0] == actual { hits += 1; }
                 next_tok = actual;
             }
             println!(
@@ -1659,6 +1916,58 @@ impl GpuRunner {
                 n_steps,
                 (hits as f64) * 100.0 / (n_steps as f64)
             );
+        }
+    }
+}
+
+#[cfg(test)]
+fn shader_compiler(source: &str) -> impl Fn(&str, &[(&str, f64)]) {
+    use wgpu::naga::back::{pipeline_constants::process_overrides, spv};
+    use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    let module = wgpu::naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+    move |entry_point: &str, overrides: &[(&str, f64)]| {
+        let constants = overrides.iter().map(|&(k, v)| (k.to_owned(), v)).collect();
+        let (module, info) = process_overrides(&module, &info, &constants).unwrap();
+        let options = spv::Options { lang_version: (1, 3), ..Default::default() };
+        let pipeline = spv::PipelineOptions {
+            shader_stage: wgpu::naga::ShaderStage::Compute,
+            entry_point: entry_point.to_owned(),
+        };
+        spv::write_vec(&module, &info, &options, Some(&pipeline)).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn e8_pair_shader_specializations_compile_without_a_gpu() {
+    let compile = shader_compiler(include_str!("shaders/gpu_e8.wgsl"));
+    compile("fwht_batch", &[("E8_PAIR_ROUTES", 1.0)]);
+    for quant_mode in [1.0, 2.0] {
+        for down in [0.0, 1.0] {
+            compile("e8_moe_pair_8", &[
+                ("E8_DIRECT_SLAB", 1.0), ("E8_MED_LUT", 1.0),
+                ("E8_QUANT_MODE", quant_mode), ("E8_PAIR_DOWN", down),
+            ]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn q8_tile_shader_specializations_compile_without_a_gpu() {
+    let compile = shader_compiler(include_str!("shaders/gpu_q8.wgsl"));
+    for entry in ["q8_matvec_tiled", "q8_matvec_packed"] {
+        for batch in 1..=MAX_BATCH {
+            for merged in [0.0, 1.0] {
+                compile(entry, &[
+                    ("Q8_DIRECT_SLAB", 1.0), ("Q8_BATCH", batch as f64), ("Q8_MERGED", merged),
+                ]);
+            }
         }
     }
 }

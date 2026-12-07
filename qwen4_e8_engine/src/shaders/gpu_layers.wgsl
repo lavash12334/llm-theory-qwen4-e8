@@ -23,7 +23,7 @@ struct LayerOp {
 
 const BATCH_STRIDE: u32 = 128000u;
 const OFF_BATCH_SIZE: u32 = 1560576u;
-const OFF_SAVE_SNAPSHOT: u32 = OFF_BATCH_SIZE + 1u;
+const OFF_SNAPSHOT_COUNT: u32 = OFF_BATCH_SIZE + 1u;
 const OFF_ATTN_CORE: u32 = 62788u;
 const KV_ONLY: u32 = 0xffffffffu;
 
@@ -138,7 +138,7 @@ fn ple_layer_1_combine(
     let tid = lid.x;
     let base = c * 2048u;
     let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
-    let save_snapshot = state[OFF_SAVE_SNAPSHOT] != 0.0;
+    let snap_count = u32(state[OFF_SNAPSHOT_COUNT]);
 
     for (var b = 0u; b < bs; b += 1u) {
         let b_off = b * BATCH_STRIDE;
@@ -210,6 +210,7 @@ fn ple_layer_1_combine(
 
         let hc_hidden = 8192u;
         let st_base = op.p7;
+        let snap_base = b * arrayLength(&linear_state);
         for (var i = tid * 2u; i < 2048u; i += 512u) {
             let ch = base + i;
             let ch1 = ch + 1u;
@@ -233,14 +234,14 @@ fn ple_layer_1_combine(
             for (var k = 0u; k < 8u; k += 1u) {
                 let v_shift = linear_state[(st_base + (k + 1u) * hc_hidden + ch) >> 1u];
                 linear_state[(st_base + k * hc_hidden + ch) >> 1u] = v_shift;
-                if (b == 0u && save_snapshot) {
-                    linear_state_snap[(st_base + k * hc_hidden + ch) >> 1u] = v_shift;
+                if (b < snap_count) {
+                    linear_state_snap[snap_base + ((st_base + k * hc_hidden + ch) >> 1u)] = v_shift;
                 }
             }
             let v_new = pack2x16float(vec2<f32>(gn0, gn1));
             linear_state[(st_base + 8u * hc_hidden + ch) >> 1u] = v_new;
-            if (b == 0u && save_snapshot) {
-                linear_state_snap[(st_base + 8u * hc_hidden + ch) >> 1u] = v_new;
+            if (b < snap_count) {
+                linear_state_snap[snap_base + ((st_base + 8u * hc_hidden + ch) >> 1u)] = v_new;
             }
         }
         workgroupBarrier();
@@ -257,7 +258,7 @@ fn deltanet_conv1d(@builtin(global_invocation_id) gid: vec3<u32>) {
     let conv_dim = 8192u;
     let st = op.p3;
     let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
-    let save_snapshot = state[OFF_SAVE_SNAPSHOT] != 0.0;
+    let snap_count = u32(state[OFF_SNAPSHOT_COUNT]);
     let cw0 = op.p2 + ch * 4u;
     let cw1 = op.p2 + ch1 * 4u;
     let i0 = (st + 0u * conv_dim + ch) >> 1u;
@@ -285,10 +286,11 @@ fn deltanet_conv1d(@builtin(global_invocation_id) gid: vec3<u32>) {
         linear_state[i0] = w1;
         linear_state[i1] = w2;
         linear_state[i2] = w_new;
-        if (b == 0u && save_snapshot) {
-            linear_state_snap[i0] = w1;
-            linear_state_snap[i1] = w2;
-            linear_state_snap[i2] = w_new;
+        if (b < snap_count) {
+            let snap_base = b * arrayLength(&linear_state);
+            linear_state_snap[snap_base + i0] = w1;
+            linear_state_snap[snap_base + i1] = w2;
+            linear_state_snap[snap_base + i2] = w_new;
         }
     }
 }
@@ -305,7 +307,7 @@ fn deltanet_ssm(
     let v1 = v0 + 1u;
     let kh = vh >> 1u;
     let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
-    let save_snapshot = state[OFF_SAVE_SNAPSHOT] != 0.0;
+    let snap_count = u32(state[OFF_SNAPSHOT_COUNT]);
     let s_base = (op.p7 + vh * 16384u + v0) >> 1u;
 
     for (var b = 0u; b < bs; b += 1u) {
@@ -358,7 +360,8 @@ fn deltanet_ssm(
         let delta1 = (vv1 - kv_mem1) * beta_t;
         var out0: f32 = 0.0;
         var out1: f32 = 0.0;
-        let save_snap = b == 0u && save_snapshot;
+        let save_snap = b < snap_count;
+        let snap_base = b * arrayLength(&linear_state);
         for (var k = 0u; k < 128u; k += 2u) {
             let i0 = s_base + (k + 0u) * 64u;
             let i1 = s_base + (k + 1u) * 64u;
@@ -375,8 +378,8 @@ fn deltanet_ssm(
             linear_state[i0] = pk0;
             linear_state[i1] = pk1;
             if (save_snap) {
-                linear_state_snap[i0] = pk0;
-                linear_state_snap[i1] = pk1;
+                linear_state_snap[snap_base + i0] = pk0;
+                linear_state_snap[snap_base + i1] = pk1;
             }
             let qq0 = sm128_q[k + 0u];
             let qq1 = sm128_q[k + 1u];
