@@ -1,10 +1,15 @@
-use crate::loader::{LoadedModel, ModelIndex};
+mod csr_index;
+mod timing;
+
+use crate::loader::{ExpertMeta, LoadedModel, ModelIndex};
 use bytemuck::{Pod, Zeroable};
 use half::f16;
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fs::File;
 use std::num::NonZeroU64;
+use std::time::Instant;
+use timing::{ForwardStats, ForwardTiming};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -17,7 +22,7 @@ pub struct MatvecOp {
     pub k_cols: u32,
     pub x_off: u32,
     pub y_off: u32,
-    pub _pad: u32,
+    pub aux_off: u32,
 }
 
 #[repr(C)]
@@ -77,9 +82,27 @@ pub struct ExpertGpuMeta {
     pub csr_vals_off: u32,
     pub packed24: u32,
     pub col_bits: u32,
-    pub _pad0: u32,
+    pub csr_prefix_off: u32,
     pub _pad1: u32,
     pub _pad2: u32,
+}
+
+impl ExpertGpuMeta {
+    fn from_index(exp: &ExpertMeta, slab_idx: u32, e8_off: u32, csr_prefix_off: u32) -> Self {
+        let ms_off = e8_off + exp.e8_bytes as u32;
+        let rs_off = ms_off + exp.micro_scales_bytes as u32;
+        let csr_rc_off = rs_off + exp.row_scale_bytes as u32;
+        let (csr_ent_off, csr_vals_off, packed24) = if exp.csr.packed24 {
+            (csr_rc_off + exp.csr.row_counts_bytes as u32, 0, 1)
+        } else {
+            let ent = csr_rc_off + exp.csr.row_ptr_bytes as u32;
+            (ent, ent + exp.csr.col_idx_bytes as u32, 0)
+        };
+        Self {
+            slab_idx, e8_off, ms_off, rs_off, csr_rc_off, csr_ent_off, csr_vals_off,
+            packed24, col_bits: exp.csr.col_bits, csr_prefix_off, _pad1: 0, _pad2: 0,
+        }
+    }
 }
 
 // Fixed float32 offsets inside `state_buf`
@@ -120,11 +143,15 @@ const OFF_BATCH_SIZE: u32 = 1560576;
 const STATE_TOTAL_F32: u64 = 1560592;
 
 const OPS_STRIDE: u64 = 256;
+pub const MAX_BATCH: usize = 4;
+pub const MAX_SEQ: usize = 512;
+const MAX_SLABS: usize = 12;
+const KV_LAYER_FLOATS: u32 = 2 * MAX_SEQ as u32 * 512;
 
 #[derive(Clone, Copy)]
 enum OpCmd {
-    Q8Matvec { slot: u32, m: u32 },
-    Q8Multi { slot: u32, total_rows: u32 },
+    Q8Matvec { slot: u32, m: u32, slab: u32 },
+    Q8Multi { slot: u32, total_rows: u32, slab_group: usize },
     FpMatvec { slot: u32, m: u32 },
     Argmax { slot: u32 },
     Fwht { slot: u32, count: u32 },
@@ -137,26 +164,24 @@ enum OpCmd {
     PleCombine { slot: u32 },
     DeltanetConv { slot: u32 },
     DeltanetSsm { slot: u32 },
-    FullAttnQkRope { slot: u32 },
+    FullAttnQkRope { slot: u32, kv_only: bool },
     FullAttnGqa { slot: u32 },
     RouterTopk8 { slot: u32 },
     Swiglu8 { slot: u32 },
     ShSwiglu { slot: u32 },
     ShScale { slot: u32 },
     MtpPreFc { slot: u32 },
-    MtpRepeatHyper { slot: u32 },
+    MtpHidden { slot: u32, m: u32, slab: u32 },
 }
 
-pub struct MtpData {
-    index: ModelIndex,
-    mmap: Mmap,
-    _dense_slab: wgpu::Buffer,
-    moe_buf: wgpu::Buffer,
-    expert_base: u32,
-    pre_commands: Vec<OpCmd>,
-    post_commands: Vec<OpCmd>,
+struct MtpData {
+    commands: Vec<OpCmd>,
+    kv_commands: Vec<OpCmd>,
+    pre_fc_slot: (u32, LayerOp),
     fa_qk_slot: (u32, LayerOp),
+    kv_slot: (u32, LayerOp),
     fa_gqa_slot: (u32, LayerOp),
+    next_pos: usize,
 }
 
 pub struct GpuRunner {
@@ -168,8 +193,8 @@ pub struct GpuRunner {
     // Pipelines
     p_q8: wgpu::ComputePipeline,
     p_q8_1row: wgpu::ComputePipeline,
-    p_q8_small: wgpu::ComputePipeline,
     p_q8_multi: wgpu::ComputePipeline,
+    p_q8_multi_direct: wgpu::ComputePipeline,
     p_fp: wgpu::ComputePipeline,
     p_argmax: wgpu::ComputePipeline,
     p_fwht: wgpu::ComputePipeline,
@@ -190,28 +215,26 @@ pub struct GpuRunner {
     p_sh_swiglu: wgpu::ComputePipeline,
     p_sh_scale: wgpu::ComputePipeline,
     p_mtp_pre_fc: wgpu::ComputePipeline,
-    p_mtp_repeat: wgpu::ComputePipeline,
+    p_mtp_hidden: wgpu::ComputePipeline,
 
     // Persistent GPU buffers & BindGroups
     state_buf: wgpu::Buffer,
     kv_cache_buf: wgpu::Buffer,
     linear_state_buf: wgpu::Buffer,
     linear_state_snap_buf: wgpu::Buffer,
-    expert_metas_buf: wgpu::Buffer,
-    top8_idx_buf: wgpu::Buffer,
     ops_buf: wgpu::Buffer,
     argmax_buf: wgpu::Buffer,
     readback_buf: wgpu::Buffer,
-    readback_top8_buf: wgpu::Buffer,
 
     bg_q8_0: wgpu::BindGroup,
+    bg_q8_slabs: Vec<wgpu::BindGroup>,
     bg_e8_0: wgpu::BindGroup,
     bg_layers_0: wgpu::BindGroup,
     bg_slabs_1: wgpu::BindGroup,
 
     // Pre-compiled command schedule for 1 token
-    ops_data: Vec<u8>,
     commands: Vec<OpCmd>,
+    head_start: usize,
     // Slots in `ops_data` that depend on `pos` / `seq_len` (10 full_attn layers)
     fa_qk_slots: Vec<(u32, LayerOp)>,
     fa_gqa_slots: Vec<(u32, LayerOp)>,
@@ -220,7 +243,8 @@ pub struct GpuRunner {
     ple_mults: Vec<i64>,
     ple_vocab_sizes: Vec<i64>,
     ple_offsets: Vec<i64>,
-    ple_prev_tokens: Vec<i64>,
+    ple_prev_tokens: [i64; 2],
+    ple_snap: [i64; 2],
 
     mtp: Option<MtpData>,
 }
@@ -231,9 +255,10 @@ impl GpuRunner {
         device: wgpu::Device,
         queue: wgpu::Queue,
         bin_path: std::path::PathBuf,
+        enable_mtp: bool,
     ) -> Result<Self, String> {
-        if model.slabs.len() > 12 {
-            return Err(format!("GpuRunner supports up to 12 VRAM slabs, got {}", model.slabs.len()));
+        if model.slabs.is_empty() || model.slabs.len() > MAX_SLABS {
+            return Err(format!("GpuRunner needs 1..={MAX_SLABS} VRAM slabs, got {}", model.slabs.len()));
         }
         let bin_file = File::open(&bin_path).map_err(|e| e.to_string())?;
         let bin_mmap = unsafe { Mmap::map(&bin_file) }.map_err(|e| e.to_string())?;
@@ -275,51 +300,52 @@ impl GpuRunner {
                 fp_map.insert(name.clone(), off_f16);
             }
         }
-        // 1b) Optional MTP weights (mtp_e8.index.json + mtp_e8.bin)
+        // 1b) All MTP experts fit in one slab. Routing stays entirely on the GPU.
         let mtp_idx_path = bin_path.parent().unwrap().join("mtp_e8.index.json");
         let mtp_bin_path = bin_path.parent().unwrap().join("mtp_e8.bin");
-        let mut mtp_loaded: Option<(ModelIndex, Mmap, wgpu::Buffer, wgpu::Buffer, HashMap<String, (u32, u32)>)> = None;
-        if mtp_idx_path.exists() && mtp_bin_path.exists() {
+        let mtp_slab_idx = model.slabs.len() as u32;
+        let mut mtp_loaded = None;
+        if enable_mtp && mtp_idx_path.exists() && mtp_bin_path.exists() {
+            if model.slabs.len() == MAX_SLABS {
+                return Err("No free storage binding for MTP; use --no-mtp".into());
+            }
             let idx_str = std::fs::read_to_string(&mtp_idx_path).map_err(|e| e.to_string())?;
             let mtp_index: ModelIndex = serde_json::from_str(&idx_str).map_err(|e| e.to_string())?;
             let mtp_file = File::open(&mtp_bin_path).map_err(|e| e.to_string())?;
             let mtp_mmap = unsafe { Mmap::map(&mtp_file) }.map_err(|e| e.to_string())?;
-            let mut mtp_dense_bytes: Vec<u8> = Vec::new();
-            let mut mtp_q8_loc: HashMap<String, (u32, u32)> = HashMap::new();
+            let size = mtp_mmap.len() as u64;
+            if size == 0 || size % 4 != 0 || size > device.limits().max_storage_buffer_binding_size as u64 {
+                return Err(format!("MTP weights do not fit in an aligned storage buffer ({size} bytes)"));
+            }
+            device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let slab = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mtp_weights"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if let Some(e) = pollster::block_on(device.pop_error_scope()) {
+                return Err(format!("Cannot allocate MTP weights: {e}; use --no-mtp"));
+            }
+            const UPLOAD_CHUNK: usize = 32 * 1024 * 1024;
+            for (i, chunk) in mtp_mmap.chunks(UPLOAD_CHUNK).enumerate() {
+                queue.write_buffer(&slab, (i * UPLOAD_CHUNK) as u64, chunk);
+                queue.submit(None);
+                device.poll(wgpu::Maintain::Wait);
+            }
             for (name, meta) in &mtp_index.tensors {
-                let off = meta.offset as usize;
-                let len = meta.nbytes as usize;
-                let slice = &mtp_mmap[off..off + len];
                 if meta.quant == "FP16" {
+                    let off = meta.offset as usize;
+                    let slice = &mtp_mmap[off..off + meta.nbytes as usize];
                     let off_f16 = fp_data.len() as u32;
                     for c in slice.chunks_exact(2) {
                         fp_data.push(u16::from_le_bytes([c[0], c[1]]));
                     }
                     fp_map.insert(name.clone(), off_f16);
-                } else if meta.quant == "Q8_0" {
-                    while mtp_dense_bytes.len() % 256 != 0 {
-                        mtp_dense_bytes.push(0);
-                    }
-                    let loff = mtp_dense_bytes.len() as u32;
-                    mtp_dense_bytes.extend_from_slice(slice);
-                    mtp_q8_loc.insert(name.clone(), (10u32, loff));
                 }
             }
-            while mtp_dense_bytes.len() % 256 != 0 {
-                mtp_dense_bytes.push(0);
-            }
-            let mtp_dense_slab = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("mtp_dense_slab"),
-                contents: &mtp_dense_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-            let mtp_moe_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("mtp_moe_buf"),
-                size: 12 * 1024 * 1024,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            mtp_loaded = Some((mtp_index, mtp_mmap, mtp_dense_slab, mtp_moe_buf, mtp_q8_loc));
+            eprintln!("[MTP] Loaded {:.1} MiB of resident weights (256 experts)", size as f64 / 1048576.0);
+            mtp_loaded = Some((mtp_index, slab, mtp_mmap));
         }
 
         if fp_data.len() % 2 != 0 { fp_data.push(0); }
@@ -334,9 +360,9 @@ impl GpuRunner {
         queue.submit(None);
         device.poll(wgpu::Maintain::Wait);
 
-        // 2) Pack all 80*256 ExpertGpuMeta + hadamard_signs
+        // 2) Pack expert metadata, Hadamard signs and packed CSR row offsets.
         let mut expert_metas: Vec<ExpertGpuMeta> = Vec::with_capacity(40 * 2 * 256);
-        let mut signs_all: Vec<f32> = Vec::new();
+        let mut expert_aux: Vec<u32> = Vec::new();
         let mut signs_off_map: HashMap<String, u32> = HashMap::new();
         let mut is_high_map: HashMap<String, u32> = HashMap::new();
 
@@ -345,55 +371,41 @@ impl GpuRunner {
                 let name = format!("model.language_model.layers.{l}.mlp.experts.{proj}");
                 let meta = model.index.tensors.get(&name).ok_or_else(|| format!("Missing {name}"))?;
                 is_high_map.insert(name.clone(), if meta.quant == "E8_HIGH" { 1 } else { 0 });
-                signs_off_map.insert(name.clone(), signs_all.len() as u32);
-                for &s in &meta.hadamard_signs {
-                    signs_all.push(s as f32);
-                }
+                signs_off_map.insert(name.clone(), expert_aux.len() as u32);
+                expert_aux.extend(meta.hadamard_signs.iter().map(|&s| f32::from(s).to_bits()));
                 for exp in &meta.experts {
                     let (slab_idx, loff) = model
                         .resolve_range(exp.offset, exp.nbytes)
                         .ok_or_else(|| format!("Expert in {name} not in VRAM slab"))?;
-                    let e8_off = loff;
-                    let ms_off = e8_off + exp.e8_bytes as u32;
-                    let rs_off = ms_off + exp.micro_scales_bytes as u32;
-                    let csr_rc_off = rs_off + exp.row_scale_bytes as u32;
-                    let (csr_ent_off, csr_vals_off, packed24) = if exp.csr.packed24 {
-                        (csr_rc_off + exp.csr.row_counts_bytes as u32, 0u32, 1u32)
-                    } else {
-                        let ent = csr_rc_off + exp.csr.row_ptr_bytes as u32;
-                        let vals = ent + exp.csr.col_idx_bytes as u32;
-                        (ent, vals, 0u32)
-                    };
-                    expert_metas.push(ExpertGpuMeta {
-                        slab_idx: slab_idx as u32,
-                        e8_off,
-                        ms_off,
-                        rs_off,
-                        csr_rc_off,
-                        csr_ent_off,
-                        csr_vals_off,
-                        packed24,
-                        col_bits: exp.csr.col_bits,
-                        _pad0: 0,
-                        _pad1: 0,
-                        _pad2: 0,
-                    });
+                    let prefix = if exp.csr.packed24 {
+                        csr_index::append(&mut expert_aux, &bin_mmap, exp, meta.shape[1])?
+                    } else { 0 };
+                    expert_metas.push(ExpertGpuMeta::from_index(exp, slab_idx as u32, loff, prefix));
                 }
             }
         }
 
         let mtp_expert_base = expert_metas.len() as u32;
-        if let Some((ref mtp_index, _, _, _, _)) = mtp_loaded {
+        if let Some((ref mtp_index, ref slab, ref mtp_mmap)) = mtp_loaded {
             for proj in ["gate_up_proj", "down_proj"] {
                 let name = format!("mtp.layers.0.mlp.experts.{proj}");
                 let meta = mtp_index.tensors.get(&name).ok_or_else(|| format!("Missing {name}"))?;
                 is_high_map.insert(name.clone(), if meta.quant == "E8_HIGH" { 1 } else { 0 });
-                signs_off_map.insert(name.clone(), signs_all.len() as u32);
-                for &s in &meta.hadamard_signs {
-                    signs_all.push(s as f32);
+                signs_off_map.insert(name.clone(), expert_aux.len() as u32);
+                expert_aux.extend(meta.hadamard_signs.iter().map(|&s| f32::from(s).to_bits()));
+                if meta.experts.len() != 256 {
+                    return Err(format!("Expected 256 experts in {name}"));
+                }
+                for exp in &meta.experts {
+                    if exp.offset + exp.nbytes > slab.size() {
+                        return Err(format!("Expert in {name} is outside MTP weights"));
+                    }
+                    let prefix = if exp.csr.packed24 {
+                        csr_index::append(&mut expert_aux, mtp_mmap, exp, meta.shape[1])?
+                    } else { 0 };
+                    expert_metas.push(ExpertGpuMeta::from_index(exp, mtp_slab_idx, exp.offset as u32, prefix));
                 }
             }
-            expert_metas.resize(expert_metas.len() + 512, ExpertGpuMeta::zeroed());
         }
 
         let em_bytes = ((expert_metas.len() * std::mem::size_of::<ExpertGpuMeta>()) as u64 + 3) & !3;
@@ -404,14 +416,13 @@ impl GpuRunner {
             mapped_at_creation: false,
         });
         queue.write_buffer(&expert_metas_buf, 0, bytemuck::cast_slice(&expert_metas));
-        let signs_bytes = ((signs_all.len() * 4) as u64 + 3) & !3;
-        let signs_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("signs_all"),
-            size: signs_bytes,
+        let expert_aux_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("expert signs and CSR row index"),
+            size: (expert_aux.len() * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&signs_buf, 0, bytemuck::cast_slice(&signs_all));
+        queue.write_buffer(&expert_aux_buf, 0, bytemuck::cast_slice(&expert_aux));
 
         // 3) Allocate state, kv_cache (10 layers * 1024 * 512 * 2 * 4 = 40 MiB), linear_state (~66 MB)
         let state_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -423,7 +434,7 @@ impl GpuRunner {
         let kv_layers: u64 = if mtp_loaded.is_some() { 11 } else { 10 };
         let kv_cache_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kv_cache"),
-            size: kv_layers * 2 * 512 * 512 * 4, // 20-22 MiB
+            size: kv_layers * u64::from(KV_LAYER_FLOATS) * 4, // 20-22 MiB
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -444,7 +455,7 @@ impl GpuRunner {
         let top8_idx_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("top8_idx"),
             size: 128, // 4 * 32 bytes
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
         let argmax_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -456,12 +467,6 @@ impl GpuRunner {
         let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback_u32"),
             size: 16,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let readback_top8_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback_top8"),
-            size: 32,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -489,9 +494,9 @@ impl GpuRunner {
                 };
                 return Ok((meta, loc));
             }
-            if let Some((ref mtp_idx, _, _, _, ref q8_loc)) = mtp_loaded {
+            if let Some((ref mtp_idx, _, _)) = mtp_loaded {
                 if let Some(meta) = mtp_idx.tensors.get(name) {
-                    let loc = q8_loc.get(name).copied();
+                    let loc = (meta.quant == "Q8_0").then_some((mtp_slab_idx, meta.offset as u32));
                     return Ok((meta, loc));
                 }
             }
@@ -512,10 +517,10 @@ impl GpuRunner {
                     k_cols: if do_silu { k | 0x8000_0000 } else { k },
                     x_off,
                     y_off,
-                    _pad: 0,
+                    aux_off: 0,
                 };
                 let slot = push_op(ops_data, bytemuck::bytes_of(&op));
-                commands.push(OpCmd::Q8Matvec { slot, m });
+                commands.push(OpCmd::Q8Matvec { slot, m, slab: slab_idx });
             } else {
                 let fp_off = *fp_map.get(name).ok_or_else(|| format!("Missing fp {name}"))?;
                 let op = MatvecOp {
@@ -526,7 +531,7 @@ impl GpuRunner {
                     k_cols: k,
                     x_off,
                     y_off,
-                    _pad: 0,
+                    aux_off: 0,
                 };
                 let slot = push_op(ops_data, bytemuck::bytes_of(&op));
                 commands.push(OpCmd::FpMatvec { slot, m });
@@ -538,7 +543,10 @@ impl GpuRunner {
             emit_matvec_ex(name, x_off, y_off, false, ops_data, commands)
         };
 
-        let emit_multi = |specs: &[(&str, u32)], x_off: u32, ops_data: &mut Vec<u8>, commands: &mut Vec<OpCmd>| -> Result<(), String> {
+        // Single-slab groups always occupy slots 0..MAX_SLABS. A merged
+        // projection that crosses slabs gets a group of just its own weights.
+        let mut q8_slab_groups: Vec<[u32; 4]> = (0..MAX_SLABS as u32).map(|slab| [slab; 4]).collect();
+        let mut emit_multi = |specs: &[(&str, u32)], x_off: u32, ops_data: &mut Vec<u8>, commands: &mut Vec<OpCmd>| -> Result<(), String> {
             let mut mop = MultiMatvecOp {
                 x_off,
                 k_cols: 0,
@@ -551,23 +559,34 @@ impl GpuRunner {
                 y_offs: [0; 4],
                 row_starts: [0; 4],
             };
+            let mut slabs = [0; 4];
             for (idx, &(name, y_off)) in specs.iter().enumerate() {
                 let (meta, q8_loc) = resolve_meta(name)?;
                 let m = meta.shape[0] as u32;
                 let k = meta.shape[1] as u32;
                 let (slab_idx, loff) = q8_loc.ok_or_else(|| format!("{name} not in VRAM"))?;
+                if idx == 0 { slabs.fill(slab_idx); }
+                else if mop.k_cols != k { return Err(format!("Projection width mismatch for {name}")); }
+                slabs[idx] = slab_idx;
                 mop.k_cols = k;
                 mop.row_starts[idx] = mop.total_rows;
-                mop.slabs[idx] = slab_idx;
+                mop.slabs[idx] = idx as u32;
                 mop.scales[idx] = loff;
                 mop.quants[idx] = loff + meta.scales_nbytes as u32;
                 mop.m_rows[idx] = m;
                 mop.y_offs[idx] = y_off;
                 mop.total_rows += m;
             }
+            let slab_group = match q8_slab_groups.iter().position(|g| *g == slabs) {
+                Some(i) => i,
+                None => {
+                    q8_slab_groups.push(slabs);
+                    q8_slab_groups.len() - 1
+                }
+            };
             let total_rows = mop.total_rows;
             let slot = push_op(ops_data, bytemuck::bytes_of(&mop));
-            commands.push(OpCmd::Q8Multi { slot, total_rows });
+            commands.push(OpCmd::Q8Multi { slot, total_rows, slab_group });
             Ok(())
         };
 
@@ -662,7 +681,7 @@ impl GpuRunner {
                     p7: ssm_base_off + linear_idx * 32 * 128 * 128,
                 }));
                 commands.push(OpCmd::DeltanetSsm { slot: ss });
-                emit_matvec(&format!("{p}.out_proj.weight"), OFF_QKV_ACT, OFF_ATTN_OUT, &mut ops_data, &mut commands)?;
+                emit_matvec(&format!("{p}.out_proj.weight"), OFF_ATTN_CORE, OFF_ATTN_OUT, &mut ops_data, &mut commands)?;
                 linear_idx += 1;
             } else {
                 let p = format!("model.language_model.layers.{l}.self_attn");
@@ -677,7 +696,7 @@ impl GpuRunner {
                     &mut commands,
                 )?;
 
-                let kv_layer_base = full_idx * 2 * 512 * 512;
+                let kv_layer_base = full_idx * KV_LAYER_FLOATS;
                 let qk_op = LayerOp {
                     p0: OFF_QKV_ACT,
                     p1: OFF_K_RAW,
@@ -690,7 +709,7 @@ impl GpuRunner {
                 };
                 let s_qk = push_op(&mut ops_data, bytemuck::bytes_of(&qk_op));
                 fa_qk_slots.push((s_qk, qk_op));
-                commands.push(OpCmd::FullAttnQkRope { slot: s_qk });
+                commands.push(OpCmd::FullAttnQkRope { slot: s_qk, kv_only: false });
 
                 let gqa_op = LayerOp {
                     p0: OFF_Q_ROT,
@@ -783,38 +802,67 @@ impl GpuRunner {
 
         // Final mixer + lm_head + argmax
         emit_hc("model.language_model.hyper_connection_mixer", false, pending_add.take(), &mut ops_data, &mut commands)?;
+        let head_start = commands.len();
         emit_matvec("lm_head.weight", OFF_MIXED_X, OFF_LOGITS, &mut ops_data, &mut commands)?;
         let lm_m = model.index.tensors["lm_head.weight"].shape[0] as u32;
         let s_am = push_op(&mut ops_data, bytemuck::bytes_of(&MatvecOp {
             slab_idx: 0, scales_off: 0, quants_off: 0,
-            m_rows: lm_m, k_cols: 0, x_off: OFF_LOGITS, y_off: 0, _pad: 0,
+            m_rows: lm_m, k_cols: 0, x_off: OFF_LOGITS, y_off: 0, aux_off: 0,
         }));
         commands.push(OpCmd::Argmax { slot: s_am });
 
         // 4b) Optional MTP 1-layer speculative draft schedule
-        let mtp_compiled = if mtp_loaded.is_some() {
-            let mut pre_cmds = Vec::new();
-            let mut post_cmds = Vec::new();
-            let s_pre = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
+        let mtp = if mtp_loaded.is_some() {
+            let mut mtp_cmds = Vec::new();
+            // vLLM/SGLang residual_linear_shared: use all four streams before the
+            // target's final mixer. The draft block has its own final mixer.
+            let pre_fc = LayerOp {
                 p0: OFF_PLE_EMB,
-                p1: OFF_HC_NORMED,
+                p1: OFF_HC_NORMED_DIV,
                 p2: fp_map["mtp.pre_fc_norm_embedding.weight"],
-                p3: OFF_MIXED_X,
+                p3: OFF_HYPER,
                 p4: fp_map["mtp.pre_fc_norm_hidden.weight"],
-                p5: OFF_HC_NORMED + 2048,
+                p5: OFF_HC_NORMED,
                 p6: 0, p7: 0,
+            };
+            let s_pre = push_op(&mut ops_data, bytemuck::bytes_of(&pre_fc));
+            mtp_cmds.push(OpCmd::MtpPreFc { slot: s_pre });
+            emit_matvec("mtp.fc_embedding.weight", OFF_HC_NORMED_DIV, OFF_ATTN_OUT, &mut ops_data, &mut mtp_cmds)?;
+            let (fh_meta, fh_loc) = resolve_meta("mtp.fc_hidden.weight")?;
+            let (slab_idx, fh_off) = fh_loc.ok_or("MTP fc_hidden must be Q8_0")?;
+            if fh_meta.shape != [2048, 2048] {
+                return Err("MTP fc_hidden must be 2048x2048".into());
+            }
+            let s_hidden = push_op(&mut ops_data, bytemuck::bytes_of(&MatvecOp {
+                slab_idx, scales_off: fh_off, quants_off: fh_off + fh_meta.scales_nbytes as u32,
+                m_rows: 2048, k_cols: 2048, x_off: OFF_HC_NORMED, y_off: OFF_HYPER,
+                aux_off: OFF_ATTN_OUT,
             }));
-            pre_cmds.push(OpCmd::MtpPreFc { slot: s_pre });
-            emit_matvec("mtp.fc_embedding.weight", OFF_HC_NORMED, OFF_ATTN_OUT, &mut ops_data, &mut pre_cmds)?;
-            emit_matvec("mtp.fc_hidden.weight", OFF_HC_NORMED + 2048, OFF_MLP_OUT, &mut ops_data, &mut pre_cmds)?;
-            let s_rep = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
-                p0: OFF_ATTN_OUT, p1: OFF_MLP_OUT, p2: OFF_HYPER,
-                p3: 0, p4: 0, p5: 0, p6: 0, p7: 0,
-            }));
-            pre_cmds.push(OpCmd::MtpRepeatHyper { slot: s_rep });
+            mtp_cmds.push(OpCmd::MtpHidden { slot: s_hidden, m: 2048, slab: slab_idx });
 
-            emit_hc("mtp.layers.0.attn_hyper_connection", true, None, &mut ops_data, &mut pre_cmds)?;
+            emit_hc("mtp.layers.0.attn_hyper_connection", true, None, &mut ops_data, &mut mtp_cmds)?;
             let p = "mtp.layers.0.self_attn";
+            let mut kv_cmds = mtp_cmds.clone();
+            let mtp_kv_base = 10 * KV_LAYER_FLOATS;
+            let mqk_op = LayerOp {
+                p0: OFF_QKV_ACT, p1: OFF_K_RAW, p2: OFF_V_RAW,
+                p3: fp_map[&format!("{p}.q_norm.weight")],
+                p4: fp_map[&format!("{p}.k_norm.weight")],
+                p5: mtp_kv_base, p6: 0, p7: OFF_Q_ROT,
+            };
+            let kv_op = LayerOp { p0: u32::MAX, ..mqk_op };
+            let s_kv = push_op(&mut ops_data, bytemuck::bytes_of(&kv_op));
+            emit_multi(
+                &[
+                    (&format!("{p}.k_proj.weight"), OFF_K_RAW),
+                    (&format!("{p}.v_proj.weight"), OFF_V_RAW),
+                ],
+                OFF_MIXED_X,
+                &mut ops_data,
+                &mut kv_cmds,
+            )?;
+            kv_cmds.push(OpCmd::FullAttnQkRope { slot: s_kv, kv_only: true });
+
             emit_multi(
                 &[
                     (&format!("{p}.q_proj.weight"), OFF_QKV_ACT),
@@ -823,26 +871,21 @@ impl GpuRunner {
                 ],
                 OFF_MIXED_X,
                 &mut ops_data,
-                &mut pre_cmds,
+                &mut mtp_cmds,
             )?;
-            let mtp_kv_base = 10u32 * 2 * 512 * 512;
-            let mqk_op = LayerOp {
-                p0: OFF_QKV_ACT, p1: OFF_K_RAW, p2: OFF_V_RAW,
-                p3: fp_map[&format!("{p}.q_norm.weight")],
-                p4: fp_map[&format!("{p}.k_norm.weight")],
-                p5: mtp_kv_base, p6: 0, p7: OFF_Q_ROT,
-            };
             let s_mqk = push_op(&mut ops_data, bytemuck::bytes_of(&mqk_op));
-            pre_cmds.push(OpCmd::FullAttnQkRope { slot: s_mqk });
+            mtp_cmds.push(OpCmd::FullAttnQkRope { slot: s_mqk, kv_only: false });
+            // QSA selects all causal tokens below the checkpoint's 2048-token
+            // budget; MAX_SEQ=512 is therefore exactly dense GQA here.
             let mgqa_op = LayerOp {
                 p0: OFF_Q_ROT, p1: OFF_QKV_ACT, p2: mtp_kv_base, p3: 1, p4: OFF_ATTN_CORE,
                 p5: 0, p6: 0, p7: 0,
             };
             let s_mgqa = push_op(&mut ops_data, bytemuck::bytes_of(&mgqa_op));
-            pre_cmds.push(OpCmd::FullAttnGqa { slot: s_mgqa });
-            emit_matvec(&format!("{p}.o_proj.weight"), OFF_ATTN_CORE, OFF_ATTN_OUT, &mut ops_data, &mut pre_cmds)?;
+            mtp_cmds.push(OpCmd::FullAttnGqa { slot: s_mgqa });
+            emit_matvec(&format!("{p}.o_proj.weight"), OFF_ATTN_CORE, OFF_ATTN_OUT, &mut ops_data, &mut mtp_cmds)?;
 
-            emit_hc("mtp.layers.0.mlp_hyper_connection", true, Some((OFF_ATTN_OUT, OFF_INJ)), &mut ops_data, &mut pre_cmds)?;
+            emit_hc("mtp.layers.0.mlp_hyper_connection", true, Some((OFF_ATTN_OUT, OFF_INJ)), &mut ops_data, &mut mtp_cmds)?;
             let pm = "mtp.layers.0.mlp";
             emit_multi(
                 &[
@@ -851,25 +894,25 @@ impl GpuRunner {
                 ],
                 OFF_MIXED_X,
                 &mut ops_data,
-                &mut pre_cmds,
+                &mut mtp_cmds,
             )?;
             let s_shsw = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
                 p0: OFF_SH_GATE, p1: OFF_SH_UP, p2: OFF_SH_ACT, p3: 512, p4: 0, p5: 0, p6: 0, p7: 0,
             }));
-            pre_cmds.push(OpCmd::ShSwiglu { slot: s_shsw });
-            emit_matvec(&format!("{pm}.shared_expert.down_proj.weight"), OFF_SH_ACT, OFF_SH_OUT, &mut ops_data, &mut pre_cmds)?;
-            emit_matvec(&format!("{pm}.shared_expert_gate.weight"), OFF_MIXED_X, OFF_SH_G_LOGIT, &mut ops_data, &mut pre_cmds)?;
+            mtp_cmds.push(OpCmd::ShSwiglu { slot: s_shsw });
+            emit_matvec(&format!("{pm}.shared_expert.down_proj.weight"), OFF_SH_ACT, OFF_SH_OUT, &mut ops_data, &mut mtp_cmds)?;
+            emit_matvec(&format!("{pm}.shared_expert_gate.weight"), OFF_MIXED_X, OFF_SH_G_LOGIT, &mut ops_data, &mut mtp_cmds)?;
             let s_shsc = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
                 p0: OFF_SH_OUT, p1: OFF_SH_G_LOGIT, p2: 2048, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0,
             }));
-            pre_cmds.push(OpCmd::ShScale { slot: s_shsc });
-            emit_matvec(&format!("{pm}.gate.weight"), OFF_MIXED_X, OFF_ROUTER_LOGITS, &mut ops_data, &mut pre_cmds)?;
+            mtp_cmds.push(OpCmd::ShScale { slot: s_shsc });
+            emit_matvec(&format!("{pm}.gate.weight"), OFF_MIXED_X, OFF_ROUTER_LOGITS, &mut ops_data, &mut mtp_cmds)?;
             let s_rt = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
                 p0: OFF_ROUTER_LOGITS, p1: OFF_TOP8_W, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0, p7: 0,
             }));
-            pre_cmds.push(OpCmd::RouterTopk8 { slot: s_rt });
+            mtp_cmds.push(OpCmd::RouterTopk8 { slot: s_rt });
 
-            // Post commands (after CPU uploads 8 active MTP experts to slab 11)
+            // Both projections read the GPU router's selected expert IDs directly.
             let gu_name = format!("{pm}.experts.gate_up_proj");
             let dn_name = format!("{pm}.experts.down_proj");
             let s_gu = push_op(&mut ops_data, bytemuck::bytes_of(&MoeOp {
@@ -880,12 +923,12 @@ impl GpuRunner {
                 x_off: OFF_MIXED_X, x_rot_off: OFF_X_ROT, y_off: OFF_MOE_GU, sh_out_off: OFF_SH_OUT,
                 top8_idx_off: 0, top8_w_off: OFF_TOP8_W, sub_gain_low: 0.60,
             }));
-            post_cmds.push(OpCmd::Fwht { slot: s_gu, count: 1 });
-            post_cmds.push(OpCmd::MoeGateUp8 { slot: s_gu, m: 1024 });
+            mtp_cmds.push(OpCmd::Fwht { slot: s_gu, count: 1 });
+            mtp_cmds.push(OpCmd::MoeGateUp8 { slot: s_gu, m: 1024 });
             let s_sw8 = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
                 p0: OFF_MOE_GU, p1: OFF_MOE_ACT, p2: 512, p3: 1024, p4: 0, p5: 0, p6: 0, p7: 0,
             }));
-            post_cmds.push(OpCmd::Swiglu8 { slot: s_sw8 });
+            mtp_cmds.push(OpCmd::Swiglu8 { slot: s_sw8 });
             let s_dn = push_op(&mut ops_data, bytemuck::bytes_of(&MoeOp {
                 tensor_base: mtp_expert_base + 256,
                 m_rows: 2048, k_cols: 512,
@@ -894,13 +937,17 @@ impl GpuRunner {
                 x_off: OFF_MOE_ACT, x_rot_off: OFF_X_ROT, y_off: OFF_MLP_OUT, sh_out_off: OFF_SH_OUT,
                 top8_idx_off: 0, top8_w_off: OFF_TOP8_W, sub_gain_low: 0.60,
             }));
-            post_cmds.push(OpCmd::Fwht { slot: s_dn, count: 8 });
-            post_cmds.push(OpCmd::MoeDown8 { slot: s_dn, m: 2048 });
-            emit_hc("mtp.hyper_connection_mixer", false, Some((OFF_MLP_OUT, OFF_INJ)), &mut ops_data, &mut post_cmds)?;
-            emit_matvec("lm_head.weight", OFF_MIXED_X, OFF_LOGITS, &mut ops_data, &mut post_cmds)?;
-            post_cmds.push(OpCmd::Argmax { slot: s_am });
+            mtp_cmds.push(OpCmd::Fwht { slot: s_dn, count: 8 });
+            mtp_cmds.push(OpCmd::MoeDown8 { slot: s_dn, m: 2048 });
+            emit_hc("mtp.hyper_connection_mixer", false, Some((OFF_MLP_OUT, OFF_INJ)), &mut ops_data, &mut mtp_cmds)?;
+            emit_matvec("lm_head.weight", OFF_MIXED_X, OFF_LOGITS, &mut ops_data, &mut mtp_cmds)?;
+            mtp_cmds.push(OpCmd::Argmax { slot: s_am });
 
-            Some((pre_cmds, post_cmds, (s_mqk, mqk_op), (s_mgqa, mgqa_op)))
+            Some(MtpData {
+                commands: mtp_cmds, kv_commands: kv_cmds,
+                pre_fc_slot: (s_pre, pre_fc), fa_qk_slot: (s_mqk, mqk_op),
+                kv_slot: (s_kv, kv_op), fa_gqa_slot: (s_mgqa, mgqa_op), next_pos: 0,
+            })
         } else {
             None
         };
@@ -944,7 +991,7 @@ impl GpuRunner {
                 wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
         });
-        let slab_entries_layout: Vec<wgpu::BindGroupLayoutEntry> = (0..12)
+        let slab_entries_layout: Vec<wgpu::BindGroupLayoutEntry> = (0..MAX_SLABS as u32)
             .map(|b| wgpu::BindGroupLayoutEntry {
                 binding: b,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -959,6 +1006,10 @@ impl GpuRunner {
         let bgl_slabs_1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_slabs_1"),
             entries: &slab_entries_layout,
+        });
+        let bgl_q8_slabs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_q8_slabs"),
+            entries: &slab_entries_layout[..4],
         });
 
         let bg_q8_0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -978,7 +1029,7 @@ impl GpuRunner {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: state_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: expert_metas_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: signs_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: expert_aux_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: top8_idx_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ops_buf, offset: 0, size: NonZeroU64::new(OPS_STRIDE) }) },
             ],
@@ -996,27 +1047,14 @@ impl GpuRunner {
                 wgpu::BindGroupEntry { binding: 6, resource: linear_state_snap_buf.as_entire_binding() },
             ],
         });
-        let slab_bg_entries: Vec<wgpu::BindGroupEntry> = (0..12)
+        let slab_bg_entries: Vec<wgpu::BindGroupEntry> = (0..MAX_SLABS)
             .map(|b| {
-                let res = if b == 10 {
-                    if let Some((_, _, ref dense_slab, _, _)) = mtp_loaded {
-                        dense_slab.as_entire_binding()
-                    } else {
-                        model.slabs[model.slabs.len() - 1].buffer.as_entire_binding()
-                    }
-                } else if b == 11 {
-                    if let Some((_, _, _, ref moe_buf, _)) = mtp_loaded {
-                        moe_buf.as_entire_binding()
-                    } else {
-                        model.slabs[model.slabs.len() - 1].buffer.as_entire_binding()
-                    }
-                } else {
-                    let s_idx = b.min(model.slabs.len() - 1);
-                    model.slabs[s_idx].buffer.as_entire_binding()
-                };
+                let buf = model.slabs.get(b).map(|s| &s.buffer)
+                    .or_else(|| mtp_loaded.as_ref().filter(|_| b as u32 == mtp_slab_idx).map(|(_, buf, _)| buf))
+                    .unwrap_or(&model.slabs[0].buffer);
                 wgpu::BindGroupEntry {
                     binding: b as u32,
-                    resource: res,
+                    resource: buf.as_entire_binding(),
                 }
             })
             .collect();
@@ -1025,10 +1063,26 @@ impl GpuRunner {
             layout: &bgl_slabs_1,
             entries: &slab_bg_entries,
         });
+        let bg_q8_slabs = q8_slab_groups.iter().map(|slabs| {
+            let entries = std::array::from_fn::<_, 4, _>(|i| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: slab_bg_entries[slabs[i] as usize].resource.clone(),
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_q8_slabs"),
+                layout: &bgl_q8_slabs,
+                entries: &entries,
+            })
+        }).collect();
 
         let pl_q8 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pl_q8"),
-            bind_group_layouts: &[&bgl_q8_0, &bgl_slabs_1],
+            bind_group_layouts: &[&bgl_q8_0, &bgl_q8_slabs],
+            push_constant_ranges: &[],
+        });
+        let pl_q8_aux = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl_q8_aux"),
+            bind_group_layouts: &[&bgl_q8_0],
             push_constant_ranges: &[],
         });
         let pl_e8 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1046,16 +1100,24 @@ impl GpuRunner {
         let m_e8 = device.create_shader_module(wgpu::include_wgsl!("shaders/gpu_e8.wgsl"));
         let m_ly = device.create_shader_module(wgpu::include_wgsl!("shaders/gpu_layers.wgsl"));
 
-        let mk = |layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str| {
+        let mk_with = |layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str, compilation_options| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(layout),
                 module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options,
                 cache: None,
             })
         };
+        let mk = |layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str| {
+            mk_with(layout, module, entry, Default::default())
+        };
+        let direct_slab = HashMap::from([("Q8_DIRECT_SLAB".to_owned(), 1.0)]);
+        let mk_direct = |entry: &str| mk_with(&pl_q8, &m_q8, entry, wgpu::PipelineCompilationOptions {
+            constants: &direct_slab,
+            ..Default::default()
+        });
 
         // Load PLE integer buffers on CPU
         let read_i64 = |name: &str| -> Result<Vec<i64>, String> {
@@ -1074,12 +1136,12 @@ impl GpuRunner {
             fp_bytes as f64 / (1024.0 * 1024.0),
         );
 
-        let p_q8 = mk(&pl_q8, &m_q8, "q8_matvec_state");
-        let p_q8_1row = mk(&pl_q8, &m_q8, "q8_matvec_1row");
-        let p_q8_small = mk(&pl_q8, &m_q8, "q8_matvec_small_m");
+        let p_q8 = mk_direct("q8_matvec_state");
+        let p_q8_1row = mk_direct("q8_matvec_1row");
         let p_q8_multi = mk(&pl_q8, &m_q8, "q8_matvec_multi");
-        let p_fp = mk(&pl_q8, &m_q8, "fp_matvec_state");
-        let p_argmax = mk(&pl_q8, &m_q8, "argmax_state");
+        let p_q8_multi_direct = mk_direct("q8_matvec_multi");
+        let p_fp = mk(&pl_q8_aux, &m_q8, "fp_matvec_state");
+        let p_argmax = mk(&pl_q8_aux, &m_q8, "argmax_state");
         let p_fwht = mk(&pl_e8, &m_e8, "fwht_batch");
         let p_moe_gu = mk(&pl_e8, &m_e8, "e8_moe_gate_up_8");
         let p_moe_dn = mk(&pl_e8, &m_e8, "e8_moe_down_8");
@@ -1098,24 +1160,7 @@ impl GpuRunner {
         let p_sh_swiglu = mk(&pl_layers, &m_ly, "sh_swiglu");
         let p_sh_scale = mk(&pl_layers, &m_ly, "sh_scale");
         let p_mtp_pre_fc = mk(&pl_layers, &m_ly, "mtp_pre_fc");
-        let p_mtp_repeat = mk(&pl_layers, &m_ly, "mtp_repeat_hyper");
-
-        let mtp = if let (Some((mtp_index, mtp_mmap, dense_slab, moe_buf, _)), Some((pre_commands, post_commands, fa_qk_slot, fa_gqa_slot))) = (mtp_loaded, mtp_compiled) {
-            eprintln!("[MTP] Loaded 1-layer speculative head into VRAM (53.5 MiB dense + 12 MiB active MoE)");
-            Some(MtpData {
-                index: mtp_index,
-                mmap: mtp_mmap,
-                _dense_slab: dense_slab,
-                moe_buf,
-                expert_base: mtp_expert_base,
-                pre_commands,
-                post_commands,
-                fa_qk_slot,
-                fa_gqa_slot,
-            })
-        } else {
-            None
-        };
+        let p_mtp_hidden = mk_direct("q8_mtp_hidden");
 
         Ok(Self {
             model,
@@ -1124,8 +1169,8 @@ impl GpuRunner {
             bin_mmap,
             p_q8,
             p_q8_1row,
-            p_q8_small,
             p_q8_multi,
+            p_q8_multi_direct,
             p_fp,
             p_argmax,
             p_fwht,
@@ -1146,29 +1191,28 @@ impl GpuRunner {
             p_sh_swiglu,
             p_sh_scale,
             p_mtp_pre_fc,
-            p_mtp_repeat,
+            p_mtp_hidden,
             state_buf,
             kv_cache_buf,
             linear_state_buf,
             linear_state_snap_buf,
-            expert_metas_buf,
-            top8_idx_buf,
             ops_buf,
             argmax_buf,
             readback_buf,
-            readback_top8_buf,
             bg_q8_0,
+            bg_q8_slabs,
             bg_e8_0,
             bg_layers_0,
             bg_slabs_1,
-            ops_data,
             commands,
+            head_start,
             fa_qk_slots,
             fa_gqa_slots,
             ple_mults,
             ple_vocab_sizes,
             ple_offsets,
-            ple_prev_tokens: vec![248044, 248044],
+            ple_prev_tokens: [248044; 2],
+            ple_snap: [248044; 2],
             mtp,
         })
     }
@@ -1177,7 +1221,12 @@ impl GpuRunner {
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.clear_buffer(&self.linear_state_buf, 0, None);
         self.queue.submit(Some(enc.finish()));
-        self.ple_prev_tokens = vec![248044, 248044];
+        self.ple_prev_tokens = [248044; 2];
+        self.ple_snap = self.ple_prev_tokens;
+        if let Some(mtp) = self.mtp.as_mut() {
+            // KV caches only read the written prefix; stale entries are never visible.
+            mtp.next_pos = 0;
+        }
     }
 
     fn embed_token(&self, token_id: usize) -> Vec<f32> {
@@ -1203,7 +1252,7 @@ impl GpuRunner {
         let t0 = token_id as i64;
         let t1 = if t0 == eos { eos } else { self.ple_prev_tokens[1] };
         let t2 = if t0 == eos || t1 == eos { eos } else { self.ple_prev_tokens[0] };
-        self.ple_prev_tokens = vec![self.ple_prev_tokens[1], t0];
+        self.ple_prev_tokens = [self.ple_prev_tokens[1], t0];
 
         let mmap = self.model.engram_mmap.as_ref().unwrap();
         let shard_dim = self.model.index.engram_table.shard_shape[1];
@@ -1239,9 +1288,9 @@ impl GpuRunner {
     fn encode_cmds(&self, cp: &mut wgpu::ComputePass, cmds: &[OpCmd], bs: u32) {
         for &cmd in cmds {
             match cmd {
-                OpCmd::Q8Matvec { slot, m } => {
+                OpCmd::Q8Matvec { slot, m, slab } => {
                     cp.set_bind_group(0, &self.bg_q8_0, &[slot * OPS_STRIDE as u32, 0]);
-                    cp.set_bind_group(1, &self.bg_slabs_1, &[]);
+                    cp.set_bind_group(1, &self.bg_q8_slabs[slab as usize], &[]);
                     if m <= 8192 {
                         cp.set_pipeline(&self.p_q8_1row);
                         cp.dispatch_workgroups(m, 1, 1);
@@ -1251,10 +1300,11 @@ impl GpuRunner {
                         cp.dispatch_workgroups(n_wg.min(65535), (n_wg + 65534) / 65535, 1);
                     }
                 }
-                OpCmd::Q8Multi { slot, total_rows } => {
-                    cp.set_pipeline(&self.p_q8_multi);
+                OpCmd::Q8Multi { slot, total_rows, slab_group } => {
+                    let pipeline = if slab_group < MAX_SLABS { &self.p_q8_multi_direct } else { &self.p_q8_multi };
+                    cp.set_pipeline(pipeline);
                     cp.set_bind_group(0, &self.bg_q8_0, &[0, slot * OPS_STRIDE as u32]);
-                    cp.set_bind_group(1, &self.bg_slabs_1, &[]);
+                    cp.set_bind_group(1, &self.bg_q8_slabs[slab_group], &[]);
                     let n_wg = (total_rows + 15) / 16;
                     let wx = n_wg.min(65535);
                     let wy = (n_wg + 65534) / 65535;
@@ -1263,13 +1313,11 @@ impl GpuRunner {
                 OpCmd::FpMatvec { slot, m } => {
                     cp.set_pipeline(&self.p_fp);
                     cp.set_bind_group(0, &self.bg_q8_0, &[slot * OPS_STRIDE as u32, 0]);
-                    cp.set_bind_group(1, &self.bg_slabs_1, &[]);
                     cp.dispatch_workgroups(m, 1, 1);
                 }
                 OpCmd::Argmax { slot } => {
                     cp.set_pipeline(&self.p_argmax);
                     cp.set_bind_group(0, &self.bg_q8_0, &[slot * OPS_STRIDE as u32, 0]);
-                    cp.set_bind_group(1, &self.bg_slabs_1, &[]);
                     cp.dispatch_workgroups(1, bs, 1);
                 }
                 OpCmd::Fwht { slot, count } => {
@@ -1330,10 +1378,10 @@ impl GpuRunner {
                     cp.set_bind_group(0, &self.bg_layers_0, &[slot * OPS_STRIDE as u32]);
                     cp.dispatch_workgroups(32, 1, 1);
                 }
-                OpCmd::FullAttnQkRope { slot } => {
+                OpCmd::FullAttnQkRope { slot, kv_only } => {
                     cp.set_pipeline(&self.p_fa_qk);
                     cp.set_bind_group(0, &self.bg_layers_0, &[slot * OPS_STRIDE as u32]);
-                    cp.dispatch_workgroups(18, bs, 1);
+                    cp.dispatch_workgroups(if kv_only { 2 } else { 18 }, bs, 1);
                 }
                 OpCmd::FullAttnGqa { slot } => {
                     cp.set_pipeline(&self.p_fa_gqa);
@@ -1363,133 +1411,107 @@ impl GpuRunner {
                 OpCmd::MtpPreFc { slot } => {
                     cp.set_pipeline(&self.p_mtp_pre_fc);
                     cp.set_bind_group(0, &self.bg_layers_0, &[slot * OPS_STRIDE as u32]);
-                    cp.dispatch_workgroups(2, 1, 1);
+                    cp.dispatch_workgroups(2, bs, 1);
                 }
-                OpCmd::MtpRepeatHyper { slot } => {
-                    cp.set_pipeline(&self.p_mtp_repeat);
-                    cp.set_bind_group(0, &self.bg_layers_0, &[slot * OPS_STRIDE as u32]);
-                    cp.dispatch_workgroups(8, 1, 1);
+                OpCmd::MtpHidden { slot, m, slab } => {
+                    cp.set_pipeline(&self.p_mtp_hidden);
+                    cp.set_bind_group(0, &self.bg_q8_0, &[slot * OPS_STRIDE as u32, 0]);
+                    cp.set_bind_group(1, &self.bg_q8_slabs[slab as usize], &[]);
+                    cp.dispatch_workgroups(m, bs, 1);
                 }
             }
         }
     }
 
-    pub fn mtp_draft_gpu(&mut self, token_id: usize, pos: usize) -> Option<usize> {
-        if self.mtp.is_none() {
-            return None;
-        }
-        let emb = self.embed_token(token_id);
-        self.queue.write_buffer(&self.state_buf, (OFF_PLE_EMB as u64) * 4, bytemuck::cast_slice(&emb));
-        self.queue.write_buffer(&self.state_buf, (OFF_BATCH_SIZE as u64) * 4, bytemuck::bytes_of(&1.0f32));
+    fn write_layer_op(&self, slot: u32, op: &LayerOp) {
+        self.queue.write_buffer(&self.ops_buf, u64::from(slot) * OPS_STRIDE, bytemuck::bytes_of(op));
+    }
 
-        let mtp = self.mtp.as_ref().unwrap();
-        let (qk_slot, mut qk_op) = mtp.fa_qk_slot;
+    fn read_argmax(&self, count: usize) -> Vec<usize> {
+        let slice = self.readback_buf.slice(..(count * 4) as u64);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let tokens = {
+            let data = slice.get_mapped_range();
+            bytemuck::cast_slice::<u8, u32>(&data).iter().map(|&x| x as usize).collect()
+        };
+        self.readback_buf.unmap();
+        tokens
+    }
+
+    /// MTP row t uses target hidden[t] and the embedding of token[t+1]. For
+    /// cache-only steps the lower scratch lanes are overwritten, but any source
+    /// lanes at or above tokens.len() remain available for the next draft.
+    fn run_mtp(&mut self, tokens: &[usize], pos: usize, src_lane: usize, draft: bool) {
+        let mtp = self.mtp.as_ref().expect("MTP weights are not loaded");
+        let bs = tokens.len();
+        assert!(bs != 0 && src_lane + bs <= MAX_BATCH && pos + bs <= MAX_SEQ);
+        assert_eq!(pos, mtp.next_pos, "MTP KV prefix must be contiguous");
+
+        for (b, &token_id) in tokens.iter().enumerate() {
+            let emb = self.embed_token(token_id);
+            let off = (b * BATCH_STRIDE as usize + OFF_PLE_EMB as usize) as u64 * 4;
+            self.queue.write_buffer(&self.state_buf, off, bytemuck::cast_slice(&emb));
+        }
+        self.queue.write_buffer(&self.state_buf, u64::from(OFF_BATCH_SIZE) * 4, bytemuck::bytes_of(&(bs as f32)));
+        let (pre_slot, mut pre_op) = mtp.pre_fc_slot;
+        pre_op.p6 = src_lane as u32;
+        self.write_layer_op(pre_slot, &pre_op);
+
+        let (qk_slot, mut qk_op) = if draft { mtp.fa_qk_slot } else { mtp.kv_slot };
         qk_op.p6 = pos as u32;
-        self.queue.write_buffer(&self.ops_buf, (qk_slot as u64) * OPS_STRIDE, bytemuck::bytes_of(&qk_op));
-        let (gqa_slot, mut gqa_op) = mtp.fa_gqa_slot;
-        gqa_op.p3 = (pos + 1) as u32;
-        self.queue.write_buffer(&self.ops_buf, (gqa_slot as u64) * OPS_STRIDE, bytemuck::bytes_of(&gqa_op));
+        self.write_layer_op(qk_slot, &qk_op);
+        if draft {
+            let (slot, mut op) = mtp.fa_gqa_slot;
+            op.p3 = (pos + 1) as u32;
+            self.write_layer_op(slot, &op);
+        }
 
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut cp = enc.begin_compute_pass(&Default::default());
-            self.encode_cmds(&mut cp, &mtp.pre_commands, 1);
+            let cmds = if draft { &mtp.commands } else { &mtp.kv_commands };
+            self.encode_cmds(&mut cp, cmds, bs as u32);
         }
-        enc.copy_buffer_to_buffer(&self.top8_idx_buf, 0, &self.readback_top8_buf, 0, 32);
+        if draft {
+            enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.readback_buf, 0, (bs * 4) as u64);
+        }
         self.queue.submit(Some(enc.finish()));
-        self.device.poll(wgpu::Maintain::Wait);
-
-        let top8: [u32; 8] = {
-            let slice = self.readback_top8_buf.slice(..32);
-            pollster::block_on(async {
-                let (tx, rx) = std::sync::mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
-                self.device.poll(wgpu::Maintain::Wait);
-                rx.recv().unwrap().unwrap();
-            });
-            let data = slice.get_mapped_range();
-            let mut arr = [0u32; 8];
-            arr.copy_from_slice(bytemuck::cast_slice::<u8, u32>(&data));
-            drop(data);
-            self.readback_top8_buf.unmap();
-            arr
-        };
-
-        // Upload 8 active gate_up + 8 active down experts to mtp.moe_buf (slab 11)
-        let gu_meta = &mtp.index.tensors["mtp.layers.0.mlp.experts.gate_up_proj"];
-        let dn_meta = &mtp.index.tensors["mtp.layers.0.mlp.experts.down_proj"];
-        let mut staging: Vec<u8> = Vec::with_capacity(11 * 1024 * 1024);
-        for (proj_idx, tmeta) in [(0u32, gu_meta), (1u32, dn_meta)] {
-            for &e in &top8 {
-                let exp = &tmeta.experts[e as usize];
-                while staging.len() % 256 != 0 { staging.push(0); }
-                let loff = staging.len() as u32;
-                let src_off = exp.offset as usize;
-                staging.extend_from_slice(&mtp.mmap[src_off..src_off + exp.nbytes as usize]);
-
-                let e8_off = loff;
-                let ms_off = e8_off + exp.e8_bytes as u32;
-                let rs_off = ms_off + exp.micro_scales_bytes as u32;
-                let csr_rc_off = rs_off + exp.row_scale_bytes as u32;
-                let (csr_ent_off, csr_vals_off, packed24) = if exp.csr.packed24 {
-                    (csr_rc_off + exp.csr.row_counts_bytes as u32, 0u32, 1u32)
-                } else {
-                    let ent = csr_rc_off + exp.csr.row_ptr_bytes as u32;
-                    let vals = ent + exp.csr.col_idx_bytes as u32;
-                    (ent, vals, 0u32)
-                };
-                let gmeta = ExpertGpuMeta {
-                    slab_idx: 11,
-                    e8_off, ms_off, rs_off, csr_rc_off, csr_ent_off, csr_vals_off,
-                    packed24, col_bits: exp.csr.col_bits,
-                    _pad0: 0, _pad1: 0, _pad2: 0,
-                };
-                let slot_idx = (mtp.expert_base + proj_idx * 256 + e) as u64;
-                let byte_off = slot_idx * (std::mem::size_of::<ExpertGpuMeta>() as u64);
-                self.queue.write_buffer(&self.expert_metas_buf, byte_off, bytemuck::bytes_of(&gmeta));
-            }
-        }
-        while staging.len() % 4 != 0 { staging.push(0); }
-        self.queue.write_buffer(&mtp.moe_buf, 0, &staging);
-
-        let mut enc2 = self.device.create_command_encoder(&Default::default());
-        {
-            let mut cp = enc2.begin_compute_pass(&Default::default());
-            self.encode_cmds(&mut cp, &mtp.post_commands, 1);
-        }
-        enc2.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.readback_buf, 0, 4);
-        self.queue.submit(Some(enc2.finish()));
-        self.device.poll(wgpu::Maintain::Wait);
-
-        let slice = self.readback_buf.slice(..4);
-        pollster::block_on(async {
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
-            self.device.poll(wgpu::Maintain::Wait);
-            rx.recv().unwrap().unwrap();
-        });
-        let draft_tok = {
-            let data = slice.get_mapped_range();
-            bytemuck::cast_slice::<u8, u32>(&data)[0] as usize
-        };
-        self.readback_buf.unmap();
-        Some(draft_tok)
+        self.mtp.as_mut().unwrap().next_pos = pos + bs;
     }
 
-    pub fn restore_linear_snap(&self) {
+    /// Populate the MTP attention prefix without computing Q, MoE or logits.
+    pub fn mtp_cache_gpu(&mut self, tokens: &[usize], pos: usize, src_lane: usize) {
+        if !tokens.is_empty() {
+            self.run_mtp(tokens, pos, src_lane, false);
+        }
+    }
+
+    /// Draft the successor of token_id and commit token_id's MTP KV row.
+    pub fn mtp_draft_gpu(&mut self, token_id: usize, pos: usize, src_lane: usize) -> usize {
+        self.run_mtp(&[token_id], pos, src_lane, true);
+        self.read_argmax(1)[0]
+    }
+
+    /// Restore recurrent state and CPU Engram history to after lane 0.
+    pub fn restore_linear_snap(&mut self) {
         let mut enc = self.device.create_command_encoder(&Default::default());
         let sz = self.linear_state_buf.size();
         enc.copy_buffer_to_buffer(&self.linear_state_snap_buf, 0, &self.linear_state_buf, 0, sz);
         self.queue.submit(Some(enc.finish()));
-        self.device.poll(wgpu::Maintain::Wait);
+        self.ple_prev_tokens = self.ple_snap;
     }
 
-    /// Run ALL 40 layers + lm_head + argmax for a batch of 1..=4 tokens in ONE GPU submit!
-    pub fn forward_batch_gpu(&mut self, tokens: &[usize], pos: usize) -> Vec<usize> {
-        let bs = tokens.len().clamp(1, 4);
-        self.queue.write_buffer(&self.state_buf, (OFF_BATCH_SIZE as u64) * 4, bytemuck::bytes_of(&(bs as f32)));
+    fn forward_batch(&mut self, tokens: &[usize], pos: usize, save_snap: bool, logits: bool, timing: Option<&ForwardTiming>) -> Vec<usize> {
+        let bs = tokens.len();
+        assert!((1..=MAX_BATCH).contains(&bs) && pos + bs <= MAX_SEQ);
+        debug_assert!(logits || timing.is_none());
+        let control = [bs as f32, u32::from(save_snap) as f32];
+        self.queue.write_buffer(&self.state_buf, u64::from(OFF_BATCH_SIZE) * 4, bytemuck::cast_slice(&control));
 
-        for (b, &token_id) in tokens.iter().take(bs).enumerate() {
+        for (b, &token_id) in tokens.iter().enumerate() {
             let b_off = (b as u64) * (BATCH_STRIDE as u64);
             let emb = self.embed_token(token_id);
             let mut hyper = Vec::with_capacity(8192);
@@ -1500,150 +1522,122 @@ impl GpuRunner {
                 let engram = self.lookup_engram_2048(token_id);
                 self.queue.write_buffer(&self.state_buf, (b_off + OFF_PLE_EMB as u64) * 4, bytemuck::cast_slice(&engram));
             }
+            if b == 0 && save_snap {
+                self.ple_snap = self.ple_prev_tokens;
+            }
         }
 
         for &(slot, mut op) in &self.fa_qk_slots {
             op.p6 = pos as u32;
-            self.queue.write_buffer(&self.ops_buf, (slot as u64) * OPS_STRIDE, bytemuck::bytes_of(&op));
+            self.write_layer_op(slot, &op);
         }
         for &(slot, mut op) in &self.fa_gqa_slots {
             op.p3 = (pos + 1) as u32;
-            self.queue.write_buffer(&self.ops_buf, (slot as u64) * OPS_STRIDE, bytemuck::bytes_of(&op));
+            self.write_layer_op(slot, &op);
         }
 
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
-            let mut cp = enc.begin_compute_pass(&Default::default());
-            self.encode_cmds(&mut cp, &self.commands, bs as u32);
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: timing.map(ForwardTiming::pass_writes),
+            });
+            let cmds = if logits { &self.commands[..] } else { &self.commands[..self.head_start] };
+            if let Some(timing) = timing.filter(|t| !t.spans.is_empty()) {
+                let mut start = 0;
+                for (i, span) in timing.spans.iter().enumerate() {
+                    self.encode_cmds(&mut cp, &cmds[start..span.end], bs as u32);
+                    start = span.end;
+                    if start < cmds.len() {
+                        cp.write_timestamp(&timing.queries, i as u32 + 1);
+                    }
+                }
+            } else {
+                self.encode_cmds(&mut cp, cmds, bs as u32);
+            }
         }
-        let copy_bytes = (bs * 4) as u64;
-        enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.readback_buf, 0, copy_bytes);
+        if logits {
+            enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.readback_buf, 0, (bs * 4) as u64);
+        }
+        if let Some(timing) = timing {
+            timing.resolve(&mut enc);
+        }
         self.queue.submit(Some(enc.finish()));
-        self.device.poll(wgpu::Maintain::Wait);
+        if logits { self.read_argmax(bs) } else { Vec::new() }
+    }
 
-        let slice = self.readback_buf.slice(..copy_bytes);
-        pollster::block_on(async {
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
-            self.device.poll(wgpu::Maintain::Wait);
-            rx.recv().unwrap().unwrap();
-        });
-        let next_toks: Vec<usize> = {
-            let data = slice.get_mapped_range();
-            bytemuck::cast_slice::<u8, u32>(&data).iter().map(|&x| x as usize).collect()
-        };
-        self.readback_buf.unmap();
-        next_toks
+    /// Process a known prefix; only the last batch needs logits.
+    pub fn prefill_batch_gpu(&mut self, tokens: &[usize], pos: usize, logits: bool) -> Vec<usize> {
+        self.forward_batch(tokens, pos, false, logits, None)
+    }
+
+    /// Verify speculative tokens and keep a checkpoint after the first lane.
+    pub fn verify_batch_gpu(&mut self, tokens: &[usize], pos: usize) -> Vec<usize> {
+        self.forward_batch(tokens, pos, tokens.len() > 1, true, None)
     }
 
     /// Run ALL 40 layers + lm_head + argmax in ONE GPU submit!
     pub fn forward_token_gpu(&mut self, token_id: usize, pos: usize) -> usize {
-        self.forward_batch_gpu(&[token_id], pos)[0]
+        self.forward_batch(&[token_id], pos, false, true, None)[0]
     }
 
-    /// Profile where time goes across the 1360 ops in 1 token
-    pub fn bench_breakdown(&mut self) {
-        use std::time::Instant;
-        // Warmup 1 token
-        let _ = self.forward_token_gpu(9707, 0);
-
-        let groups: [(&str, fn(&OpCmd) -> bool); 6] = [
-            ("Q8Matvec (non-lm_head)", |c| matches!(c, OpCmd::Q8Matvec { m, .. } if *m < 200000) || matches!(c, OpCmd::Q8Multi { .. })),
-            ("Q8Matvec (lm_head)", |c| matches!(c, OpCmd::Q8Matvec { m, .. } if *m >= 200000)),
-            ("FpMatvec (gate/hc)", |c| matches!(c, OpCmd::FpMatvec { .. })),
-            ("E8 GateUp8 (40x8)", |c| matches!(c, OpCmd::MoeGateUp8 { .. })),
-            ("E8 Down8 (40x8)", |c| matches!(c, OpCmd::MoeDown8 { .. })),
-            ("LayerOps (HC/DN/FA/SwiGLU)", |c| !matches!(c, OpCmd::Q8Matvec { .. } | OpCmd::FpMatvec { .. } | OpCmd::MoeGateUp8 { .. } | OpCmd::MoeDown8 { .. } | OpCmd::Argmax { .. })),
-        ];
-
-        for (label, pred) in groups {
-            let mut cnt = 0usize;
+    fn bench_verifier(&mut self, tokens: &[usize], context: usize, bs: usize, samples: usize, timing: Option<&ForwardTiming>) -> ForwardStats {
+        self.reset_state();
+        for (i, chunk) in tokens[..context].chunks(MAX_BATCH).enumerate() {
+            let pos = i * MAX_BATCH;
+            self.prefill_batch_gpu(chunk, pos, pos + chunk.len() == context);
+        }
+        let mut stats = ForwardStats::default();
+        for (i, batch) in tokens[context..context + bs * samples].chunks_exact(bs).enumerate() {
             let t0 = Instant::now();
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            {
-                let mut cp = enc.begin_compute_pass(&Default::default());
-                for &cmd in &self.commands {
-                    if !pred(&cmd) { continue; }
-                    cnt += 1;
-                    match cmd {
-                        OpCmd::Q8Matvec { slot, m } => {
-                            cp.set_bind_group(0, &self.bg_q8_0, &[slot * OPS_STRIDE as u32, 0]);
-                            cp.set_bind_group(1, &self.bg_slabs_1, &[]);
-                            if m <= 16 {
-                                cp.set_pipeline(&self.p_q8_small);
-                                cp.dispatch_workgroups(m, 1, 1);
-                            } else if m <= 8192 {
-                                cp.set_pipeline(&self.p_q8_1row);
-                                cp.dispatch_workgroups(m, 1, 1);
-                            } else {
-                                cp.set_pipeline(&self.p_q8);
-                                let n_wg = (m + 15) / 16;
-                                cp.dispatch_workgroups(n_wg.min(65535), (n_wg + 65534) / 65535, 1);
-                            }
-                        }
-                        OpCmd::Q8Multi { slot, total_rows } => {
-                            cp.set_pipeline(&self.p_q8_multi);
-                            cp.set_bind_group(0, &self.bg_q8_0, &[0, slot * OPS_STRIDE as u32]);
-                            cp.set_bind_group(1, &self.bg_slabs_1, &[]);
-                            let n_wg = (total_rows + 15) / 16;
-                            cp.dispatch_workgroups(n_wg.min(65535), (n_wg + 65534) / 65535, 1);
-                        }
-                        OpCmd::FpMatvec { slot, m } => {
-                            cp.set_pipeline(&self.p_fp);
-                            cp.set_bind_group(0, &self.bg_q8_0, &[slot * OPS_STRIDE as u32, 0]);
-                            cp.set_bind_group(1, &self.bg_slabs_1, &[]);
-                            cp.dispatch_workgroups(m, 1, 1);
-                        }
-                        OpCmd::MoeGateUp8 { slot, m } => {
-                            cp.set_pipeline(&self.p_moe_gu);
-                            cp.set_bind_group(0, &self.bg_e8_0, &[slot * OPS_STRIDE as u32]);
-                            cp.set_bind_group(1, &self.bg_slabs_1, &[]);
-                            cp.dispatch_workgroups(m, 8, 1);
-                        }
-                        OpCmd::MoeDown8 { slot, m } => {
-                            cp.set_pipeline(&self.p_moe_dn);
-                            cp.set_bind_group(0, &self.bg_e8_0, &[slot * OPS_STRIDE as u32]);
-                            cp.set_bind_group(1, &self.bg_slabs_1, &[]);
-                            cp.dispatch_workgroups(m, 8, 1);
-                        }
-                        OpCmd::DeltanetSsm { slot } => {
-                            cp.set_pipeline(&self.p_dn_ssm);
-                            cp.set_bind_group(0, &self.bg_layers_0, &[slot * OPS_STRIDE as u32]);
-                            cp.dispatch_workgroups(32, 1, 1);
-                        }
-                        OpCmd::FullAttnGqa { slot } => {
-                            cp.set_pipeline(&self.p_fa_gqa);
-                            cp.set_bind_group(0, &self.bg_layers_0, &[slot * OPS_STRIDE as u32]);
-                            cp.dispatch_workgroups(16, 1, 1);
-                        }
-                        _ => {}
+            self.forward_batch(batch, context + i * bs, bs > 1, true, timing);
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            stats.wall_ms += wall_ms;
+            if let Some(timing) = timing { timing.collect(&self.device, &self.queue, wall_ms, &mut stats); }
+        }
+        stats
+    }
+
+    /// Time the real verifier schedule, without removing/reordering any dispatches.
+    pub fn bench_breakdown(&mut self) {
+        // Known chat prefix and teacher-forced continuation ("Write a short story about GPUs").
+        let prompt = [248045usize, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 2716, 3255, 883, 264, 4778, 21966, 13, 248046, 198, 248045, 74455, 198, 248068];
+        let tokens: Vec<_> = prompt.iter().copied().cycle().take(MAX_SEQ).collect();
+        let pass = ForwardTiming::new(&self.device, &self.commands, self.head_start, false);
+        let detail = ForwardTiming::new(&self.device, &self.commands, self.head_start, true);
+        if pass.is_none() {
+            println!("[Bench] GPU timestamps unavailable on this device; reporting wall time only");
+        } else if detail.is_none() {
+            println!("[Bench] Per-stage timestamps unavailable; reporting whole compute passes");
+        }
+        const SAMPLES: usize = 6;
+        let n = SAMPLES as f64;
+        for context in [prompt.len(), 416] {
+            for bs in 1..=MAX_BATCH {
+                if context > prompt.len() && bs != 1 && bs != MAX_BATCH { continue; }
+                let stats = self.bench_verifier(&tokens, context, bs, SAMPLES, pass.as_ref());
+                let gpu = pass.as_ref().map_or(String::new(), |_| format!(", {}", stats.gpu_summary(SAMPLES)));
+                println!("[Verifier ctx={context} B={bs}] {:.2} ms wall{gpu} (mean of {SAMPLES})", stats.wall_ms / n);
+                if let Some(detail) = detail.as_ref().filter(|_| bs == 1 || bs == MAX_BATCH) {
+                    let stats = self.bench_verifier(&tokens, context, bs, SAMPLES, Some(detail));
+                    println!("  Stage markers: {:.2} ms wall, {} (includes synchronization)", stats.wall_ms / n, stats.gpu_summary(SAMPLES));
+                    let gpu_samples = stats.gpu_samples as f64;
+                    let mut stages: Vec<_> = stats.stages.into_iter().collect();
+                    stages.sort_by(|a, b| (b.1).1.total_cmp(&(a.1).1));
+                    for (label, (dispatches, ms)) in stages {
+                        println!("  {label:26} {dispatches:4} dispatches | {:6.2} ms", ms / gpu_samples);
                     }
                 }
             }
-            self.queue.submit(Some(enc.finish()));
-            self.device.poll(wgpu::Maintain::Wait);
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            println!("[Bench] {:30} | {:4} ops | {:6.2} ms", label, cnt, ms);
-        }
-
-        // Measure B=1..4 forward_batch_gpu latency
-        for bs in [1usize, 2, 3, 4] {
-            let toks = vec![9707usize; bs];
-            let t0 = Instant::now();
-            let _ = self.forward_batch_gpu(&toks, 1);
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            println!("[Batch B={}] {:6.2} ms ({:.1} tok/s if all accepted)", bs, ms, (bs as f64) * 1000.0 / ms);
         }
 
         if self.has_mtp() {
             self.reset_state();
-            // Prefill a small prompt ("Write a short story about GPUs:")
-            let prompt = [248045usize, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 2716, 3255, 883, 264, 4778, 21966, 13, 248046, 198, 248045, 74455, 198, 248068];
             let mut next_tok = 0usize;
             for (pos, &t) in prompt.iter().enumerate() {
                 next_tok = self.forward_token_gpu(t, pos);
                 if pos + 1 < prompt.len() {
-                    let _ = self.mtp_draft_gpu(prompt[pos + 1], pos);
+                    self.mtp_cache_gpu(&[prompt[pos + 1]], pos, 0);
                 }
             }
             let mut hits = 0usize;
@@ -1652,13 +1646,10 @@ impl GpuRunner {
             for step in 0..n_steps {
                 let pos = prompt.len() + step;
                 let tm = Instant::now();
-                let draft = self.mtp_draft_gpu(next_tok, pos).unwrap_or(0);
+                let draft = self.mtp_draft_gpu(next_tok, pos - 1, 0);
                 total_ms += tm.elapsed().as_secs_f64() * 1000.0;
                 let actual = self.forward_token_gpu(next_tok, pos);
                 if draft == actual { hits += 1; }
-                if step < 8 {
-                    eprintln!("  [MTP step {step}] draft={draft} actual={actual}");
-                }
                 next_tok = actual;
             }
             println!(

@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--prompt", default=None, help="Single prompt (if omitted, runs interactive chat)")
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--reasoning", choices=["xhigh", "high", "low", "off"], default="off")
+    parser.add_argument("--speculation", choices=["auto", "off", "ngram", "mtp"], default="auto")
     parser.add_argument("--dump-awq-calib", default=None, help="Path to save real AWQ act_rms JSON")
     parser.add_argument("--render-only", action="store_true", help="Only render chat template string/tokens")
     args = parser.parse_args()
@@ -96,6 +97,8 @@ def main():
 
     engine_bin = resolve_engine(args.engine)
     cmd = [engine_bin, "--model-dir", args.model_dir, "--serve"]
+    if args.speculation in ("off", "ngram"):
+        cmd.append("--no-mtp")
     if args.dump_awq_calib:
         cmd.extend(["--dump-awq-calib", args.dump_awq_calib])
 
@@ -116,7 +119,7 @@ def main():
             add_generation_prompt=True,
             reasoning_effort=args.reasoning,
         )
-        req = json.dumps({"tokens": prompt_ids, "max_new_tokens": args.max_new_tokens})
+        req = json.dumps({"tokens": prompt_ids, "max_new_tokens": args.max_new_tokens, "speculation": args.speculation})
         proc.stdin.write(req + "\n")
         proc.stdin.flush()
 
@@ -124,13 +127,19 @@ def main():
         if not resp_line:
             raise RuntimeError("Engine exited unexpectedly")
         resp = json.loads(resp_line)
+        if "error" in resp:
+            history.pop()
+            print(f"Engine: {resp['error']}", file=sys.stderr)
+            return
         gen_ids = resp["generated_tokens"]
         parsed = parse_assistant_response_ids(gen_ids, tok)
         reply = parsed.get("content", "")
         history.append({"role": "assistant", "content": reply})
 
-        tok_s = len(gen_ids) / max(resp["elapsed_ms"] / 1000.0, 1e-6)
-        print(f"\nAssistant ({len(gen_ids)} tok, {tok_s:.1f} tok/s):\n{reply}\n")
+        decode = resp.get("decode")
+        tokens, ms, label = (max(0, len(gen_ids) - 1), decode["ms"], "decode") if decode else (len(gen_ids), resp["elapsed_ms"], "total")
+        tok_s = tokens / max(ms / 1000.0, 1e-6)
+        print(f"\nAssistant ({len(gen_ids)} tok, {tok_s:.1f} tok/s {label}):\n{reply}\n")
 
     try:
         if args.prompt:

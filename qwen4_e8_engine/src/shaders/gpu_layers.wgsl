@@ -23,6 +23,9 @@ struct LayerOp {
 
 const BATCH_STRIDE: u32 = 128000u;
 const OFF_BATCH_SIZE: u32 = 1560576u;
+const OFF_SAVE_SNAPSHOT: u32 = OFF_BATCH_SIZE + 1u;
+const OFF_ATTN_CORE: u32 = 62788u;
+const KV_ONLY: u32 = 0xffffffffu;
 
 fn read_fp_f32(idx: u32) -> f32 {
     let w = fp_weights[idx >> 1u];
@@ -135,6 +138,7 @@ fn ple_layer_1_combine(
     let tid = lid.x;
     let base = c * 2048u;
     let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
+    let save_snapshot = state[OFF_SAVE_SNAPSHOT] != 0.0;
 
     for (var b = 0u; b < bs; b += 1u) {
         let b_off = b * BATCH_STRIDE;
@@ -229,13 +233,13 @@ fn ple_layer_1_combine(
             for (var k = 0u; k < 8u; k += 1u) {
                 let v_shift = linear_state[(st_base + (k + 1u) * hc_hidden + ch) >> 1u];
                 linear_state[(st_base + k * hc_hidden + ch) >> 1u] = v_shift;
-                if (b == 0u && bs > 1u) {
+                if (b == 0u && save_snapshot) {
                     linear_state_snap[(st_base + k * hc_hidden + ch) >> 1u] = v_shift;
                 }
             }
             let v_new = pack2x16float(vec2<f32>(gn0, gn1));
             linear_state[(st_base + 8u * hc_hidden + ch) >> 1u] = v_new;
-            if (b == 0u && bs > 1u) {
+            if (b == 0u && save_snapshot) {
                 linear_state_snap[(st_base + 8u * hc_hidden + ch) >> 1u] = v_new;
             }
         }
@@ -253,6 +257,7 @@ fn deltanet_conv1d(@builtin(global_invocation_id) gid: vec3<u32>) {
     let conv_dim = 8192u;
     let st = op.p3;
     let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
+    let save_snapshot = state[OFF_SAVE_SNAPSHOT] != 0.0;
     let cw0 = op.p2 + ch * 4u;
     let cw1 = op.p2 + ch1 * 4u;
     let i0 = (st + 0u * conv_dim + ch) >> 1u;
@@ -280,7 +285,7 @@ fn deltanet_conv1d(@builtin(global_invocation_id) gid: vec3<u32>) {
         linear_state[i0] = w1;
         linear_state[i1] = w2;
         linear_state[i2] = w_new;
-        if (b == 0u && bs > 1u) {
+        if (b == 0u && save_snapshot) {
             linear_state_snap[i0] = w1;
             linear_state_snap[i1] = w2;
             linear_state_snap[i2] = w_new;
@@ -300,6 +305,7 @@ fn deltanet_ssm(
     let v1 = v0 + 1u;
     let kh = vh >> 1u;
     let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
+    let save_snapshot = state[OFF_SAVE_SNAPSHOT] != 0.0;
     let s_base = (op.p7 + vh * 16384u + v0) >> 1u;
 
     for (var b = 0u; b < bs; b += 1u) {
@@ -352,7 +358,7 @@ fn deltanet_ssm(
         let delta1 = (vv1 - kv_mem1) * beta_t;
         var out0: f32 = 0.0;
         var out1: f32 = 0.0;
-        let save_snap = (b == 0u && bs > 1u);
+        let save_snap = b == 0u && save_snapshot;
         for (var k = 0u; k < 128u; k += 2u) {
             let i0 = s_base + (k + 0u) * 64u;
             let i1 = s_base + (k + 1u) * 64u;
@@ -390,29 +396,34 @@ fn deltanet_ssm(
         let inv_n = inverseSqrt((sm128_q[0] + sm128_q[1]) / 128.0 + 1e-6);
         let z0 = state[b_off + op.p1 + vh * 128u + v0];
         let z1 = state[b_off + op.p1 + vh * 128u + v1];
-        state[b_off + op.p0 + vh * 128u + v0] = (out0 * inv_n * read_fp_f32(op.p6 + v0)) * sigmoid(z0);
-        state[b_off + op.p0 + vh * 128u + v1] = (out1 * inv_n * read_fp_f32(op.p6 + v1)) * sigmoid(z1);
+        // Q and K are shared by multiple heads. Never overwrite them in this dispatch.
+        state[b_off + OFF_ATTN_CORE + vh * 128u + v0] = (out0 * inv_n * read_fp_f32(op.p6 + v0)) * sigmoid(z0);
+        state[b_off + OFF_ATTN_CORE + vh * 128u + v1] = (out1 * inv_n * read_fp_f32(op.p6 + v1)) * sigmoid(z1);
         workgroupBarrier();
     }
 }
 
 // 8) full_attn_qk_rope: 18 workgroups (0..15 = Q, 16..17 = K), 256 threads (head_dim=256)
+// With p0=KV_ONLY, dispatch only the 2 key heads to populate the prefix cache.
 // p0=q_gate_off, p1=k_off, p2=v_off, p3=q_norm_w_off, p4=k_norm_w_off, p5=kv_layer_base, p6=pos, p7=q_out_off
 @compute @workgroup_size(256, 1, 1)
 fn full_attn_qk_rope(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let h = wid.x;
+    let h = wid.x + select(0u, 16u, op.p0 == KV_ONLY);
     let b = wid.y;
     let b_off = b * BATCH_STRIDE;
     let pos_b = op.p6 + b;
     let d = lid.x;
     let is_k = h >= 16u;
-    let kh = h - 16u;
     let nw = select(read_fp_f32(op.p3 + d), read_fp_f32(op.p4 + d), is_k);
-
-    let raw = select(state[b_off + op.p0 + h * 512u + d], state[b_off + op.p1 + kh * 256u + d], is_k);
+    var raw: f32;
+    if (is_k) {
+        raw = state[b_off + op.p1 + (h - 16u) * 256u + d];
+    } else {
+        raw = state[b_off + op.p0 + h * 512u + d];
+    }
 
     sm256[d] = raw * raw;
     workgroupBarrier();
@@ -426,6 +437,7 @@ fn full_attn_qk_rope(
 
     let inv = inverseSqrt((sm256[0] + sm256[1]) / 256.0 + 1e-6);
     let normed = raw * inv * (1.0 + nw);
+    workgroupBarrier(); // All waves must read the RMS before reusing the reduction array.
     sm256[d] = normed;
     workgroupBarrier();
 
@@ -446,6 +458,7 @@ fn full_attn_qk_rope(
     if (!is_k) {
         state[b_off + op.p7 + h * 256u + d] = rot;
     } else {
+        let kh = h - 16u;
         let k_off = op.p5 + (pos_b * 2u + kh) * 256u + d;
         let v_off = op.p5 + 262144u + (pos_b * 2u + kh) * 256u + d;
         kv_cache[k_off] = rot;
@@ -453,48 +466,96 @@ fn full_attn_qk_rope(
     }
 }
 
-// 9) full_attn_gqa: 16 x bs workgroups, 256 threads
+var<workgroup> attn_products: array<f32, 2048>; // Up to 8 waves x 256 K coordinates.
+var<workgroup> attn_scores: array<f32, 512>;
+
+fn load_kv4(base: u32, d: vec4<u32>) -> vec4<f32> {
+    return vec4<f32>(kv_cache[base + d.x], kv_cache[base + d.y],
+                     kv_cache[base + d.z], kv_cache[base + d.w]);
+}
+
+fn load_state4(base: u32, d: vec4<u32>) -> vec4<f32> {
+    return vec4<f32>(state[base + d.x], state[base + d.y], state[base + d.z], state[base + d.w]);
+}
+
+fn store_attn_products(base: u32, d: vec4<u32>, v: vec4<f32>) {
+    attn_products[base + d.x] = v.x;
+    attn_products[base + d.y] = v.y;
+    attn_products[base + d.z] = v.z;
+    attn_products[base + d.w] = v.w;
+}
+
+// 9) Tile scores over the waves, with two barriers per tile, not nine per
+// context token. Match the original FP32 dot tree and serial softmax order.
 @compute @workgroup_size(256, 1, 1)
 fn full_attn_gqa(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_invocation_id) lane: u32,
+    @builtin(subgroup_size) sg_size: u32,
 ) {
     let qh = wid.x;
     let b = wid.y;
     let b_off = b * BATCH_STRIDE;
     let seq_b = op.p3 + b;
-    let d = lid.x;
     let kvh = qh >> 3u;
+    let wave = lid.x / sg_size;
+    let n_waves = 256u / sg_size;
+    let p_base = wave * 256u;
+    let d0 = vec4<u32>(lane) + vec4<u32>(0u, 1u, 2u, 3u) * sg_size;
+    let d1 = d0 + vec4<u32>(4u * sg_size);
+    let q_base = b_off + op.p0 + qh * 256u;
+    let q0 = load_state4(q_base, d0);
+    var q1 = vec4<f32>(0.0);
+    if (sg_size == 32u) { q1 = load_state4(q_base, d1); }
+
+    let kv_base = op.p2 + kvh * 256u;
     let scaling = inverseSqrt(256.0);
-    let q_val = state[b_off + op.p0 + qh * 256u + d];
-
-    var max_s: f32 = -1e30;
-    var sum_exp: f32 = 0.0;
-    var out_d: f32 = 0.0;
-
-    for (var t = 0u; t < seq_b; t += 1u) {
-        let k_off = op.p2 + (t * 2u + kvh) * 256u + d;
-        sm256[d] = q_val * kv_cache[k_off];
+    for (var tile = 0u; tile < seq_b; tile += n_waves) {
+        let t = tile + wave;
+        if (t < seq_b) {
+            let k_base = kv_base + t * 512u;
+            // A workgroup store keeps each multiply rounded before the adds.
+            store_attn_products(p_base, d0, q0 * load_kv4(k_base, d0));
+            if (sg_size == 32u) {
+                store_attn_products(p_base, d1, q1 * load_kv4(k_base, d1));
+            }
+        }
         workgroupBarrier();
-        if (d < 128u) { sm256[d] += sm256[d + 128u]; } workgroupBarrier();
-        if (d < 64u)  { sm256[d] += sm256[d + 64u];  } workgroupBarrier();
-        if (d < 32u)  { sm256[d] += sm256[d + 32u];  } workgroupBarrier();
-        if (d < 16u)  { sm256[d] += sm256[d + 16u];  } workgroupBarrier();
-        if (d < 8u)   { sm256[d] += sm256[d + 8u];   } workgroupBarrier();
-        if (d < 4u)   { sm256[d] += sm256[d + 4u];   } workgroupBarrier();
-        if (d < 2u)   { sm256[d] += sm256[d + 2u];   } workgroupBarrier();
-
-        let score = (sm256[0] + sm256[1]) * scaling;
-        let new_max = max(max_s, score);
-        let alpha = exp(max_s - new_max);
-        let beta = exp(score - new_max);
-        let v_off = op.p2 + 262144u + (t * 2u + kvh) * 256u + d;
-        out_d = out_d * alpha + beta * kv_cache[v_off];
-        sum_exp = sum_exp * alpha + beta;
-        max_s = new_max;
+        if (t < seq_b) {
+            let p = p_base + lane;
+            var sum = (attn_products[p] + attn_products[p + 128u])
+                    + (attn_products[p + 64u] + attn_products[p + 192u]);
+            if (sg_size == 32u) {
+                sum += (attn_products[p + 32u] + attn_products[p + 160u])
+                     + (attn_products[p + 96u] + attn_products[p + 224u]);
+            } else {
+                sum += subgroupShuffleXor(sum, 32u);
+            }
+            sum += subgroupShuffleXor(sum, 16u);
+            sum += subgroupShuffleXor(sum, 8u);
+            sum += subgroupShuffleXor(sum, 4u);
+            sum += subgroupShuffleXor(sum, 2u);
+            sum += subgroupShuffleXor(sum, 1u);
+            if (lane == 0u) { attn_scores[t] = sum * scaling; }
+        }
         workgroupBarrier();
     }
 
+    let d = lid.x;
+    var max_s: f32 = -1e30;
+    var sum_exp: f32 = 0.0;
+    var out_d: f32 = 0.0;
+    for (var t = 0u; t < seq_b; t += 1u) {
+        let score = attn_scores[t];
+        let new_max = max(max_s, score);
+        let alpha = exp(max_s - new_max);
+        let beta = exp(score - new_max);
+        let v_off = kv_base + 262144u + t * 512u + d;
+        out_d = out_d * alpha + beta * kv_cache[v_off];
+        sum_exp = sum_exp * alpha + beta;
+        max_s = new_max;
+    }
     let gate_val = state[b_off + op.p1 + qh * 512u + 256u + d];
     state[b_off + op.p4 + qh * 256u + d] = (out_d / max(sum_exp, 1e-12)) * sigmoid(gate_val);
 }
@@ -597,62 +658,37 @@ fn sh_scale(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// 14) mtp_pre_fc: wid.x=0 -> norm(p0, p2) -> p1; wid.x=1 -> 4-stream norm(p3=OFF_HYPER, p4) * 0.25 -> p5
+// 14) MTP input norms: one RMS over embedding [2048], one over the complete
+// pre-mixer residual [4*2048]. p6 selects the first source lane of the target batch.
 @compute @workgroup_size(256, 1, 1)
 fn mtp_pre_fc(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let tid = lid.x;
-    if (wid.x == 0u) {
-        var ss: f32 = 0.0;
-        for (var i = tid; i < 2048u; i += 256u) {
-            let v = state[op.p0 + i];
-            ss += v * v;
-        }
-        sm256[tid] = ss;
-        workgroupBarrier();
-        if (tid < 128u) { sm256[tid] += sm256[tid + 128u]; } workgroupBarrier();
-        if (tid < 64u)  { sm256[tid] += sm256[tid + 64u]; }  workgroupBarrier();
-        if (tid < 32u)  { sm256[tid] += sm256[tid + 32u]; }  workgroupBarrier();
-        if (tid < 16u)  { sm256[tid] += sm256[tid + 16u]; }  workgroupBarrier();
-        if (tid < 8u)   { sm256[tid] += sm256[tid + 8u]; }   workgroupBarrier();
-        if (tid < 4u)   { sm256[tid] += sm256[tid + 4u]; }   workgroupBarrier();
-        if (tid < 2u)   { sm256[tid] += sm256[tid + 2u]; }   workgroupBarrier();
-        let inv = inverseSqrt((sm256[0] + sm256[1]) / 2048.0 + 1e-6);
-        for (var i = tid; i < 2048u; i += 256u) {
-            state[op.p1 + i] = state[op.p0 + i] * inv * (1.0 + read_fp_f32(op.p2 + i));
-        }
-    } else {
-        var ss: f32 = 0.0;
-        for (var i = tid; i < 2048u; i += 256u) {
-            let v = state[op.p3 + i];
-            ss += v * v;
-        }
-        sm256[tid] = ss;
-        workgroupBarrier();
-        if (tid < 128u) { sm256[tid] += sm256[tid + 128u]; } workgroupBarrier();
-        if (tid < 64u)  { sm256[tid] += sm256[tid + 64u]; }  workgroupBarrier();
-        if (tid < 32u)  { sm256[tid] += sm256[tid + 32u]; }  workgroupBarrier();
-        if (tid < 16u)  { sm256[tid] += sm256[tid + 16u]; }  workgroupBarrier();
-        if (tid < 8u)   { sm256[tid] += sm256[tid + 8u]; }   workgroupBarrier();
-        if (tid < 4u)   { sm256[tid] += sm256[tid + 4u]; }   workgroupBarrier();
-        if (tid < 2u)   { sm256[tid] += sm256[tid + 2u]; }   workgroupBarrier();
-        let inv = inverseSqrt((sm256[0] + sm256[1]) / 2048.0 + 1e-6);
-        for (var i = tid; i < 2048u; i += 256u) {
-            state[op.p5 + i] = state[op.p3 + i] * inv * (1.0 + read_fp_f32(op.p4 + i));
-        }
-    }
-}
+    let b_off = wid.y * BATCH_STRIDE;
+    let is_embedding = wid.x == 0u;
+    let n = select(8192u, 2048u, is_embedding);
+    let src = select(b_off + op.p3 + op.p6 * BATCH_STRIDE, b_off + op.p0, is_embedding);
+    let dst = b_off + select(op.p5, op.p1, is_embedding);
+    let weights = select(op.p4, op.p2, is_embedding);
 
-// 15) mtp_repeat_hyper: p0=a_off, p1=b_off, p2=hyper_off
-@compute @workgroup_size(256, 1, 1)
-fn mtp_repeat_hyper(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i < 2048u) {
-        let v = state[op.p0 + i] + state[op.p1 + i];
-        for (var c = 0u; c < 4u; c += 1u) {
-            state[op.p2 + c * 2048u + i] = v;
-        }
+    var ss: f32 = 0.0;
+    for (var i = tid; i < n; i += 256u) {
+        let v = state[src + i];
+        ss += v * v;
+    }
+    sm256[tid] = ss;
+    workgroupBarrier();
+    if (tid < 128u) { sm256[tid] += sm256[tid + 128u]; } workgroupBarrier();
+    if (tid < 64u)  { sm256[tid] += sm256[tid + 64u]; }  workgroupBarrier();
+    if (tid < 32u)  { sm256[tid] += sm256[tid + 32u]; }  workgroupBarrier();
+    if (tid < 16u)  { sm256[tid] += sm256[tid + 16u]; }  workgroupBarrier();
+    if (tid < 8u)   { sm256[tid] += sm256[tid + 8u]; }   workgroupBarrier();
+    if (tid < 4u)   { sm256[tid] += sm256[tid + 4u]; }   workgroupBarrier();
+    if (tid < 2u)   { sm256[tid] += sm256[tid + 2u]; }   workgroupBarrier();
+    let inv = inverseSqrt((sm256[0] + sm256[1]) / f32(n) + 1e-6);
+    for (var i = tid; i < n; i += 256u) {
+        state[dst + i] = state[src + i] * inv * (1.0 + read_fp_f32(weights + i));
     }
 }

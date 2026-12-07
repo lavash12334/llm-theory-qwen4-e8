@@ -10,7 +10,7 @@ struct ExpertGpuMeta {
     csr_vals_off: u32,
     packed24: u32,
     col_bits: u32,
-    _pad0: u32,
+    csr_prefix_off: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -20,7 +20,7 @@ struct MoeOp {
     m_rows: u32,
     k_cols: u32,
     is_high: u32,        // 1 = E8_HIGH, 0 = E8_MED
-    signs_off: u32,      // offset in signs_all
+    signs_off: u32,      // offset in expert_aux
     x_off: u32,          // input offset in state
     x_rot_off: u32,      // rotated input offset in state
     y_off: u32,          // output offset in state
@@ -32,7 +32,7 @@ struct MoeOp {
 
 @group(0) @binding(0) var<storage, read_write> state: array<f32>;
 @group(0) @binding(1) var<storage, read> expert_metas: array<ExpertGpuMeta>;
-@group(0) @binding(2) var<storage, read> signs_all: array<f32>;
+@group(0) @binding(2) var<storage, read> expert_aux: array<u32>;
 @group(0) @binding(3) var<storage, read> top8_idx: array<u32>;
 @group(0) @binding(4) var<uniform> op: MoeOp;
 
@@ -151,7 +151,7 @@ fn fwht_batch(
     let inv_sqrt_k = inverseSqrt(f32(k));
 
     for (var i = tid; i < k; i += 256u) {
-        smem[i] = state[bx + i] * signs_all[op.signs_off + i];
+        smem[i] = state[bx + i] * bitcast<f32>(expert_aux[op.signs_off + i]);
     }
     workgroupBarrier();
 
@@ -255,31 +255,7 @@ fn eval_expert_row(em: ExpertGpuMeta, m: u32, tid: u32, x_base: u32, xr_base: u3
         }
     }
 
-    var csr_prefix: u32 = 0u;
-    if (em.packed24 == 1u) {
-        let m4 = m >> 2u;
-        var local_sum: u32 = 0u;
-        for (var q = tid; q < m4; q += 64u) {
-            let w = read_u32_unaligned(slab, em.csr_rc_off + q * 4u);
-            local_sum += (w & 0xFFu) + ((w >> 8u) & 0xFFu) + ((w >> 16u) & 0xFFu) + (w >> 24u);
-        }
-        red[tid] = f32(local_sum);
-        workgroupBarrier();
-        if (tid < 32u) { red[tid] += red[tid + 32u]; } workgroupBarrier();
-        if (tid < 16u) { red[tid] += red[tid + 16u]; } workgroupBarrier();
-        if (tid < 8u)  { red[tid] += red[tid + 8u];  } workgroupBarrier();
-        if (tid < 4u)  { red[tid] += red[tid + 4u];  } workgroupBarrier();
-        if (tid < 2u)  { red[tid] += red[tid + 2u];  } workgroupBarrier();
-        if (tid == 0u) {
-            csr_prefix = u32(red[0] + red[1]);
-            for (var r = m4 * 4u; r < m; r += 1u) {
-                csr_prefix += read_u8(slab, em.csr_rc_off + r);
-            }
-        }
-        workgroupBarrier();
-    }
-
-    // Re-reduce main E8 dot product
+    // Reduce the main E8 dot product in its original FP32 order.
     red[tid] = acc;
     workgroupBarrier();
     if (tid < 32u) { red[tid] += red[tid + 32u]; }
@@ -297,7 +273,12 @@ fn eval_expert_row(em: ExpertGpuMeta, m: u32, tid: u32, x_base: u32, xr_base: u3
     if (tid == 0u) {
         total = red[0] + red[1];
         if (em.packed24 == 1u) {
-            let cnt = read_u8(slab, em.csr_rc_off + m);
+            let counts = read_u32_unaligned(slab, em.csr_rc_off + (m & ~3u));
+            let shift = (m & 3u) * 8u;
+            let prior = counts & ((1u << shift) - 1u);
+            let csr_prefix = expert_aux[em.csr_prefix_off + (m >> 2u)]
+                           + (prior & 0xFFu) + ((prior >> 8u) & 0xFFu) + (prior >> 16u);
+            let cnt = (counts >> shift) & 0xFFu;
             let col_mask = (1u << em.col_bits) - 1u;
             let val_shift = 16u - (24u - em.col_bits);
             for (var i = 0u; i < cnt; i += 1u) {

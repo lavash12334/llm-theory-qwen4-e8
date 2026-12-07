@@ -1,7 +1,9 @@
 # Qwen4-35B-A3B (`qwen4_moe`) RX 6800 Inference Engine — Handoff
 
 ## 1. Цель проекта
-Запуск **Qwen4-35B-A3B** на **AMD Radeon RX 6800 (16 GB VRAM, Vulkan через `wgpu 24.0.5`)** со скоростью **>= 50 tok/s** за счёт квантизации `E8` + `Q8_0`, 1-submit GPU pipeline, батчинга (`B = 1..4`) и спекулятивного декодирования (MTP + N-gram).
+Запуск **Qwen4-35B-A3B** на **AMD Radeon RX 6800 (16 GB VRAM, Vulkan через `wgpu 24.0.5`)** со скоростью **70–100 фактических decode tok/s**, с теми же greedy token IDs, что в режиме `off`. Пропускная способность верификатора при 100% acceptance — не фактическая скорость декодирования.
+
+Исходный rollback: [`handoff-baseline`](https://github.com/lavash12334/llm-theory-qwen4-e8/tree/handoff-baseline) (`7808a89`). Старые замеры и заметки: `git show handoff-baseline:HANDOFF.md`. Веса и кэши остаются локально.
 
 ---
 
@@ -15,85 +17,69 @@
 - **`mtp_e8.bin` (`346.5 MiB`) + `mtp_e8.index.json`**: извлечены и квантованы все `31` тензор `mtp.*` скриптом `extract_mtp.py` из шардов `c:\LLM_theory\_mtp_cache\model-00031..00033.safetensors` (`53.5 MiB` dense `Q8_0`, `1.1 MiB` `FP16`, `292 MiB` эксперты `E8_HIGH`/`E8_MED`).
 
 ### Движок (`c:\LLM_theory\qwen4_e8_engine\`)
-- **`src/loader.rs`**: загрузка `10` VRAM slabs (`14.142 GiB`) + `engram_mmap` + опциональный `engram_table` (`#[serde(default)]`) для загрузки `mtp_e8.index.json`.
-- **`src/shaders/gpu_q8.wgsl`**:
-  - Коалесцированные `Q8_0` MatVec (`q8_matvec_state`, `q8_matvec_1row`, `q8_matvec_small_m`, `q8_matvec_multi`), `fp_matvec_state`, `argmax_state`.
-  - **Критический фикс Wave32/Wave64 для AMD RDNA2 Vulkan:** драйвер AMD на RX 6800 запускает compute-шейдеры в **Wave32 (`subgroup_size = 32`)**, поэтому редукция через `subgroupAdd` дополнена объединением 2 подгрупп через `sg_red` при `sg_size == 32u`.
-  - **Критический фикс LDS occupancy:** `smem_x` установлен в `2048` (`8 KB` LDS вместо `32 KB`), что ускорило `lm_head` с `11.33 ms` до `~3.06 ms`.
-  - Поддержка батча `B = 1..4` (`OFF_BATCH_SIZE = 1560576u`, `BATCH_STRIDE = 128000u`, `OFF_LOGITS = 512000u`) — веса читаются 1 раз на весь батч.
-  - Фьюз `do_silu` (старший бит `k_cols`) в `q8_matvec_1row`, убравший `81` отдельный dispatch `SiluInplace`.
-- **`src/shaders/gpu_e8.wgsl`**:
-  - 1-submit 8-expert batched MoE (`fwht_batch`, `e8_moe_gate_up_8`, `e8_moe_down_8`, `moe_reduce_8`) с поддержкой батча `B = 1..4` через `wid.y` / `wid.z`.
-- **`src/shaders/gpu_layers.wgsl`**:
-  - Все слойные операции (`hc_norm_div` с фьюзом `HyperAdd`, `hc_mix`, `hyper_add`, `ple_layer_1_combine`, `deltanet_conv1d`, `deltanet_ssm`, `full_attn_qk_rope`, `full_attn_gqa`, `router_topk_8`, `swiglu_batch`, `sh_swiglu`, `sh_scale`, `mtp_pre_fc`, `mtp_repeat_hyper`).
-  - `linear_state` переведён в **упакованный `f16` (`array<u32>`, `33.0 MiB` вместо `65.9 MiB`)** с парной обработкой каналов/голов без гонок; добавлен буфер отката `linear_state_snap` (`33.0 MiB`) для спекулятивного декодирования.
-  - `kv_cache` уменьшен до `max_seq = 512` (`11` слоёв с учётом MTP = `22 MiB` вместо `40 MiB`).
-  - `hc_norm_div`, `hc_mix`, `full_attn_qk_rope`, `full_attn_gqa`, `router_topk_8`, `swiglu_batch`, `sh_swiglu`, `sh_scale` распараллелены по `wid.y`/`wid.z` для батча `B = 1..4`.
-- **`src/gpu_runner.rs`**:
-  - 1-submit 40-слойный пайплайн (`1050` ops, `84.5 MiB` `fp_weights` в `f16`).
-  - Автоматическая загрузка `mtp_e8.bin` в `slab10` (`53.5 MiB` dense `Q8_0`) + динамическая подгрузка 8 активных экспертов MTP в `slab11` (`12 MiB`).
-  - Методы: `forward_batch_gpu(&[usize], pos)`, `forward_token_gpu(tok, pos)`, `mtp_draft_gpu(tok, pos)`, `restore_linear_snap()`, `bench_breakdown()`.
-- **`src/main.rs`**:
-  - `--serve`: 4-токеновый батчевый префилл (`req.tokens.chunks(4)`).
-  - Спекулятивное декодирование: N-gram Suffix Lookup (до 3 драфт-токенов за `~0.001 ms`) + адаптивный fallback на `mtp_draft_gpu` + батчевая верификация `B = 1..4` с откатом `linear_state_snap`.
-- **`chat_runner.py` + `encoding_qwen4.py`**: чат-раннер на базе `Qwen4ChatEncoder` и `qwen4_e8_engine.exe --serve`.
+- **`src/gpu_runner.rs`**: один GPU submit на проход верификатора из 40 слоёв, `B = 1..4`, `84.5 MiB` FP-весов с MTP, KV-кэш до `512` токенов (`22 MiB` с MTP). При отклонении драфта откатываются GPU recurrent state (`33 MiB` packed FP16) и CPU-история Engram; затем переигрываются только принятые позиции после первого токена батча.
+- **MTP**: весь `mtp_e8.bin` (`346.5 MiB`, 256 экспертов) постоянно в VRAM, без CPU readback роутера и догрузки экспертов. RMSNorm применяется к полному pre-mixer hidden `[8192]`, `fc_hidden` проецирует каждый из четырёх потоков `[2048]`, к каждому прибавляется результат `fc_embedding`. Это `residual_linear_shared` из [vLLM](https://github.com/vllm-project/vllm/blob/main/vllm/models/qwen4_exp/amd/mtp.py).
+- **MTP KV**: строка `t` видит target hidden на позиции `t` и токен `t+1`. Кэш заполняется непрерывно на префилле и после принятых токенов, в том числе при n-gram. Для следующего драфта берётся последняя принятая hidden lane. На лимите `512` dense causal GQA видит те же позиции, что QSA с бюджетом `2048`.
+- **Шейдеры**: `gpu_q8.wgsl` — батчевые Q8 матвекты с раздельными частичными суммами Wave32 для строк и позиций. `gpu_layers.wgsl` — нормализация Q/K без гонки и непересекающиеся вход/выход DeltaNet SSM. `gpu_e8.wgsl` — 8 выбранных экспертов на позицию и их свёртка с shared expert.
+- **Q8 / GQA**: `77 из 80` объединённых Q8-проекций target помещаются в один slab; он привязывается напрямую. Для остальных оставлен вариант на несколько slabs. GQA считает оценки блоками, сохраняя исходное дерево суммирования FP32 и последовательный online softmax. Параллельная свёртка softmax была быстрее, но изменила greedy token IDs даже в `off`, поэтому не оставлена.
+- **CSR-индекс E8**: при загрузке для packed24 сохраняется смещение каждых четырёх строк. Шейдер прибавляет до трёх счётчиков вместо суммирования всего префикса. Дополнительные **30.70 MiB** VRAM с MTP; формат весов и путь для непакованного CSR не менялись.
+- **`src/main.rs`**: `--serve` принимает JSONL (`tokens`, `max_new_tokens`, `speculation`: `off`, `ngram`, `mtp`, `auto`). `auto` сначала пробует n-gram (до 3 токенов), иначе предлагает один MTP-токен, если MTP доступен и не отключён по низкому acceptance. `--no-mtp` не загружает MTP-веса.
+- **`chat_runner.py` / `bench_decode.py`**: чат и воспроизводимый тест скорости и greedy token IDs. Decode timer не включает префилл; первый токен, полученный от префилла, исключён из числителя tok/s.
 
 ---
 
-## 3. Актуальные замеры (после последнего `cargo build --release`)
+## 3. Замеры на RX 6800
 
-Из прогона `qwen4_e8_engine.exe --model-dir ..\out_qwen4_e8 --bench-breakdown`:
-```text
-[Load] 974 tensors, 10 VRAM slab(s), engram_mmap=true in 24.4s
-[GpuRunner] Compiled 1-submit 40-layer pipeline (1050 ops, 84.5 MiB fp_weights)
-[MTP] Loaded 1-layer speculative head into VRAM (53.5 MiB dense + 12 MiB active MoE)
-[Bench] Q8Matvec (non-lm_head)         |  402 ops |  17.37 ms
-[Bench] Q8Matvec (lm_head)             |    1 ops |   3.06 ms
-[Bench] FpMatvec (gate/hc)             |   82 ops |   1.66 ms
-[Bench] E8 GateUp8 (40x8)              |   40 ops |   2.96 ms
-[Bench] E8 Down8 (40x8)                |   40 ops |   2.80 ms
-[Bench] LayerOps (HC/DN/FA/SwiGLU)     |  564 ops |  10.54 ms
-[Batch B=1]  37.44 ms (26.7 tok/s if all accepted)
-[Batch B=2]  43.45 ms (46.0 tok/s if all accepted)
-[Batch B=3]  50.34 ms (59.6 tok/s if all accepted)
-[Batch B=4]  58.20 ms (68.7 tok/s if all accepted)
-[MTP] Draft latency: 10.17 ms/tok | Match rate: 0/20 (0.0%)
-```
-Связность проверена через `chat_runner.py`:
-- `"What is 2+2?"` -> `2 + 2 = **4**`
-- `"Repeat this exact sentence 4 times: Fast GPUs make AI inference fly."` -> точный повтор 4 раза.
+- Старый движок (`handoff-baseline`), тест MTP на 20 шагах: **0/20**, **9.85 ms/драфт**. После исправления графа и резидентности экспертов, до следующих оптимизаций: **17/20**, **5.00 ms/драфт**. Финальная сборка в `--bench-breakdown`: **17/20**, **7.21 ms/драфт**. Это smoke test, а не оценка acceptance на произвольных данных.
+- Эталон MTP-fixed (до оптимизации Q8/GQA): `story`, `code`, `repeat`, до 96 выходных токенов. Все режимы совпали с `off` по token IDs, в том числе на префиксах из 416 токенов. На коротких промптах MTP-only принял `34/62`, `46/49`, `48/48` соответственно.
+
+Фактическая скорость decode (tok/s, сумма декодированных токенов / суммарное время на трёх промптах):
+
+| Сборка | Промпт | `off` | `ngram` | `mtp` | `auto` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| MTP-fixed, эталон | короткий | 25.4 | 32.1 | 34.7 | 38.6 |
+| MTP-fixed, эталон | 416 токенов | 23.2 | 24.1 | 28.7 | 28.6 |
+| Прямая привязка Q8 + GQA с исходным порядком FP32 | короткий | 28.3 | 36.1 | 36.5 | 40.8 |
+| Прямая привязка Q8 + GQA с исходным порядком FP32 | 416 токенов | 27.8 | 28.8 | 33.0 | 33.2 |
+| Финальная: Q8/GQA + CSR-индекс E8 | короткий | 29.4 | 37.5 | 38.1 | 43.0 |
+| Финальная: Q8/GQA + CSR-индекс E8 | 416 токенов | 28.5 | 29.9 | 34.5 | 34.5 |
+
+С индексом E8 и без него все 24 запроса совпали с эталоном, а `ngram`/`mtp`/`auto` — с `off` той же сборки. На длинных промптах MTP-only принял `31/64`, `47/49`, `34/52` (`story`, `code`, `repeat`); на коротких — те же числа, что у эталона. Пик финальной сборки — **69.7 tok/s** на коротком `repeat/auto` (до индекса — **65.5 tok/s**). Там n-gram принял `68/69` предложенных токенов; на коротких `story` и `code` `auto` дал **33.4** и **39.2 tok/s**. Цель 70–100 tok/s на обычных ответах пока не достигнута.
 
 ---
 
-## 4. Что осталось сделать для стабильных >= 50 tok/s
+## 4. Профилирование
 
-1. **Починить match rate MTP (`mtp_draft_gpu` сейчас даёт 0–10% попаданий):**
-   - Проверить точный граф `mtp.*` по оригинальной реализации Qwen4 (`transformers` / конфиг модели):
-     - У `mtp.pre_fc_norm_hidden.weight` форма `[8192]`, а у `mtp.fc_hidden.weight` форма `[2048, 2048]`. Все 4 чанка `[4, 2048]` обучены по-разному (`means: -0.184, -0.199, -0.008, -0.951`).
-     - Нужно выяснить, как именно `[8192]` сворачивается в `[2048]` (проверить `rms_norm` по всей длине 8192 vs по 2048 + линейная комбинация / `hyper_connection_mixer` / какой именно hidden state подаётся в `mtp`, и не забывать заполнять `mtp` KV-cache на каждом токене префилла без пропусков).
-     - Также проверить, используются ли `mtp.layers.0.self_attn.indexer.*` (`index_qk_proj`, `q_layernorm`, `k_layernorm`) или при коротком контексте это обычный GQA.
-2. **Ускорить `mtp_draft_gpu` (с `10.17 ms` до `~3–4 ms`):**
-   - Сейчас `mtp_draft_gpu` делает 2 отдельных `queue.submit` и копирует `~9.6 MB` экспертов через `queue.write_buffer` каждый раз.
-   - Вместо 14.1 GiB+65 MiB впритык можно держать 8/16 горячих экспертов или убрать лишний `poll` между pre и post (или использовать `staging` ring-buffer).
-3. **Ускорить базовый forward pass (`B=1: 37.4 ms`, `B=4: 58.2 ms`):**
-   - Около `~20 ms` из `37.4 ms` — это накладные расходы **1050 Vulkan UAV barriers** внутри одного `ComputePass` в `wgpu` (каждый `dispatch_workgroups`, пишущий в `state`, ставит барьер).
-   - Главные кандидаты на дальнейший фьюз/ускорение:
-     - Фьюзить мелкие шейдеры (`RouterTopk8` + `FpMatvec(gate)`, `ShSwiglu` + `ShScale`, `HcMix` + следующий matvec) или выносить батчевые проходы `B=4..8` (тогда `B=4` при 70–80% acceptance или N-gram даёт `60–70+ tok/s`).
-     - Для `deltanet_ssm`: при `B=4` цикл `for b in 0..bs` работает последовательно по `32` workgroups; можно поднять occupancy или делать `B=6..8` для N-gram.
+`--bench-breakdown` выполняет полный граф верификатора с KV/recurrent state, префиллом и снимком состояния для `B>1`. Wall time усредняется по шести проходам. GPU timestamps усредняются только по валидным проходам: замеры с убывающими отметками, некорректной длительностью или GPU time больше wall time явно отбрасываются. Второй прогон на тех же токенах измеряет стадии внутри pass для `B=1` и `B=4`. Эти интервалы включают синхронизацию и не измеряют стоимость барьеров отдельно. Старый breakdown исполнял подмножества графа с некорректными счётчиками; вывод про «~20 ms Vulkan barriers» не подтверждён.
+
+Сравнение проходов верификатора до/после индекса строк E8, в мс (6/6 валидных GPU timestamps для полного прохода):
+
+| Контекст, батч | Весь проход, wall | Весь проход, GPU | E8 gate/up + down/reduce, GPU со стадиями |
+| --- | ---: | ---: | ---: |
+| 31, B=4 | 57.37 → 53.22 | 54.09 → 50.37 | 17.43 → 13.73 (5/6 после индекса) |
+| 416, B=4 | 59.00 → 54.54 | 52.97 → 48.87 | 17.33 → 14.13 |
+
+После индекса на `ctx=416, B=4` проекции Q8 без `lm_head` заняли суммарно **22.87 ms**, GQA — **1.63 ms**. При `ctx=31` — **22.31** и **0.31 ms** соответственно. Следующие кандидаты на ускорение — проекции Q8 и вычисления E8, а не GQA. Для обычных ответов один MTP-драфт за проход также ограничивает выигрыш; многотокенный драфт потребует отдельного замера acceptance и точной сверки greedy.
 
 ---
 
 ## 5. Полезные команды
 
 ```powershell
-# Сборка
-cd c:\LLM_theory\qwen4_e8_engine
-cargo build --release
+# Из корня репозитория. Не запускайте два экземпляра движка одновременно.
+cargo build --release --locked --manifest-path .\qwen4_e8_engine\Cargo.toml
+$exe = '.\qwen4_e8_engine\target\release\qwen4_e8_engine.exe'
 
-# Профилирование по категориям + B=1..4 + MTP
-.\target\release\qwen4_e8_engine.exe --model-dir ..\out_qwen4_e8 --bench-breakdown
+# Реальные batch forwards + разбивка GPU timestamps + smoke test MTP
+& $exe --model-dir .\out_qwen4_e8 --bench-breakdown
 
-# Тест через chat_runner.py
-cd c:\LLM_theory
-.\.venv\Scripts\python.exe .\chat_runner.py --prompt "What is 2+2?" --max-new-tokens 32
+# Перед изменениями: сохранить эталон для коротких и длинных префиксов (416 + до 96 = 512 токенов).
+$ref = Join-Path $env:TEMP 'opencode\qwen4-greedy-reference.json'
+.\.venv\Scripts\python.exe .\bench_decode.py --engine $exe --prompt-tokens 0 416 --max-new-tokens 96 --save-reference $ref
+# После пересборки движка с теми же весами, проверка на точное совпадение с другой сборкой:
+.\.venv\Scripts\python.exe .\bench_decode.py --engine $exe --prompt-tokens 0 416 --max-new-tokens 96 --reference $ref
+
+.\.venv\Scripts\python.exe .\chat_runner.py --prompt "What is 2+2?" --max-new-tokens 32 --speculation auto
 ```
+
+Сохранённый эталон MTP-fixed для этих прогонов находится локально в `%TEMP%\opencode\qwen4-mtp-fixed-greedy.json`, не в Git.

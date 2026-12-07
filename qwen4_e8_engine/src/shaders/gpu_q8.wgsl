@@ -8,7 +8,7 @@ struct MatvecOp {
     k_cols: u32,
     x_off: u32,
     y_off: u32,
-    _pad: u32,
+    aux_off: u32,
 };
 
 struct MultiMatvecOp {
@@ -40,29 +40,18 @@ fn read_fp_f32(idx: u32) -> f32 {
 @group(1) @binding(1) var<storage, read> slab1: array<u32>;
 @group(1) @binding(2) var<storage, read> slab2: array<u32>;
 @group(1) @binding(3) var<storage, read> slab3: array<u32>;
-@group(1) @binding(4) var<storage, read> slab4: array<u32>;
-@group(1) @binding(5) var<storage, read> slab5: array<u32>;
-@group(1) @binding(6) var<storage, read> slab6: array<u32>;
-@group(1) @binding(7) var<storage, read> slab7: array<u32>;
-@group(1) @binding(8) var<storage, read> slab8: array<u32>;
-@group(1) @binding(9) var<storage, read> slab9: array<u32>;
-@group(1) @binding(10) var<storage, read> slab10: array<u32>;
-@group(1) @binding(11) var<storage, read> slab11: array<u32>;
+
+// Most operations select their weight buffer at encode time, not per load.
+// The small fallback switch serves the few merged projections that span slabs.
+override Q8_DIRECT_SLAB: bool = false;
 
 fn read_slab_u32(slab: u32, word_idx: u32) -> u32 {
+    if (Q8_DIRECT_SLAB) { return slab0[word_idx]; }
     switch (slab) {
         case 0u: { return slab0[word_idx]; }
         case 1u: { return slab1[word_idx]; }
         case 2u: { return slab2[word_idx]; }
-        case 3u: { return slab3[word_idx]; }
-        case 4u: { return slab4[word_idx]; }
-        case 5u: { return slab5[word_idx]; }
-        case 6u: { return slab6[word_idx]; }
-        case 7u: { return slab7[word_idx]; }
-        case 8u: { return slab8[word_idx]; }
-        case 9u: { return slab9[word_idx]; }
-        case 10u: { return slab10[word_idx]; }
-        default: { return slab11[word_idx]; }
+        default: { return slab3[word_idx]; }
     }
 }
 
@@ -73,12 +62,34 @@ fn read_slab_u16(slab: u32, byte_off: u32) -> u32 {
 }
 
 var<workgroup> smem_x: array<f32, 2048>;
-var<workgroup> sg_red: array<f32, 8>;
+var<workgroup> sg_red: array<vec4<f32>, 32>;
 
 const BATCH_STRIDE: u32 = 128000u;
 const OFF_LOGITS: u32 = 512000u;
 const LOGITS_STRIDE: u32 = 262144u;
 const OFF_BATCH_SIZE: u32 = 1560576u;
+
+// Give every batch lane and every row its own partial sum. Reusing a slot
+// immediately after a barrier lets wave 1 overwrite it before wave 0 reads it.
+fn reduce_q8(acc: vec4<f32>, bs: u32, lane: u32, sg_size: u32, row: u32) -> vec4<f32> {
+    var sum = vec4<f32>(subgroupAdd(acc.x), 0.0, 0.0, 0.0);
+    if (bs > 1u) { sum.y = subgroupAdd(acc.y); }
+    if (bs > 2u) { sum.z = subgroupAdd(acc.z); }
+    if (bs > 3u) { sum.w = subgroupAdd(acc.w); }
+    if (sg_size == 32u) {
+        if (lane == 0u || lane == 32u) { sg_red[2u * row + (lane >> 5u)] = sum; }
+        workgroupBarrier();
+        if (lane == 0u) { sum = sg_red[2u * row] + sg_red[2u * row + 1u]; }
+    }
+    return sum;
+}
+
+fn write_q8(out: u32, stride: u32, bs: u32, sum: vec4<f32>) {
+    state[out] = sum.x;
+    if (bs > 1u) { state[out + stride] = sum.y; }
+    if (bs > 2u) { state[out + 2u * stride] = sum.z; }
+    if (bs > 3u) { state[out + 3u * stride] = sum.w; }
+}
 
 // 256 threads = 4 rows/pass x 4 passes = 16 rows per workgroup (used for large m like lm_head)
 @compute @workgroup_size(256, 1, 1)
@@ -150,59 +161,14 @@ fn q8_matvec_state(
             }
         }
 
-        let s0 = subgroupAdd(acc0);
-        if (sg_size == 32u) {
-            if (lane == 0u || lane == 32u) { sg_red[sub_id * 2u + (lane >> 5u)] = s0; }
-            workgroupBarrier();
-            if (lane == 0u && m < op.m_rows) { state[op.y_off + m] = sg_red[sub_id * 2u] + sg_red[sub_id * 2u + 1u]; }
-        } else {
-            if (lane == 0u && m < op.m_rows) { state[op.y_off + m] = s0; }
-        }
-        if (bs > 1u) {
-            let s1 = subgroupAdd(acc1);
-            if (sg_size == 32u) {
-                if (lane == 0u || lane == 32u) { sg_red[sub_id * 2u + (lane >> 5u)] = s1; }
-                workgroupBarrier();
-                if (lane == 0u && m < op.m_rows) { state[y_stride + op.y_off + m] = sg_red[sub_id * 2u] + sg_red[sub_id * 2u + 1u]; }
-            } else {
-                if (lane == 0u && m < op.m_rows) { state[y_stride + op.y_off + m] = s1; }
-            }
-        }
-        if (bs > 2u) {
-            let s2 = subgroupAdd(acc2);
-            if (sg_size == 32u) {
-                if (lane == 0u || lane == 32u) { sg_red[sub_id * 2u + (lane >> 5u)] = s2; }
-                workgroupBarrier();
-                if (lane == 0u && m < op.m_rows) { state[2u * y_stride + op.y_off + m] = sg_red[sub_id * 2u] + sg_red[sub_id * 2u + 1u]; }
-            } else {
-                if (lane == 0u && m < op.m_rows) { state[2u * y_stride + op.y_off + m] = s2; }
-            }
-        }
-        if (bs > 3u) {
-            let s3 = subgroupAdd(acc3);
-            if (sg_size == 32u) {
-                if (lane == 0u || lane == 32u) { sg_red[sub_id * 2u + (lane >> 5u)] = s3; }
-                workgroupBarrier();
-                if (lane == 0u && m < op.m_rows) { state[3u * y_stride + op.y_off + m] = sg_red[sub_id * 2u] + sg_red[sub_id * 2u + 1u]; }
-            } else {
-                if (lane == 0u && m < op.m_rows) { state[3u * y_stride + op.y_off + m] = s3; }
-            }
+        let sum = reduce_q8(vec4<f32>(acc0, acc1, acc2, acc3), bs, lane, sg_size, iter_p * 4u + sub_id);
+        if (lane == 0u && m < op.m_rows) {
+            write_q8(op.y_off + m, y_stride, bs, sum);
         }
     }
 }
 
-// Fast 1-row-per-wavefront (64 threads) kernel for small/medium matrices (m <= 8192) -> 16x more workgroups!
-@compute @workgroup_size(64, 1, 1)
-fn q8_matvec_1row(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(subgroup_size) sg_size: u32,
-) {
-    let m = wid.x;
-    if (m >= op.m_rows) { return; }
-    let lane = lid.x;
-    let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
-    let do_silu = (op.k_cols & 0x80000000u) != 0u;
+fn q8_row_partials(m: u32, lane: u32, x_off: u32, stride: u32, bs: u32) -> vec4<f32> {
     let k_cols = op.k_cols & 0x7FFFFFFFu;
     let blocks_per_row = k_cols >> 5u;
     let row_blk_base = m * blocks_per_row;
@@ -225,83 +191,57 @@ fn q8_matvec_1row(
             let f1 = f32(i32((word >> 8u) << 24u) >> 24u) * sc;
             let f2 = f32(i32((word >> 16u) << 24u) >> 24u) * sc;
             let f3 = f32(i32((word >> 24u) << 24u) >> 24u) * sc;
-            let xj = op.x_off + b * 32u + w_idx * 4u;
+            let xj = x_off + b * 32u + w_idx * 4u;
             acc0 += f0 * state[xj + 0u] + f1 * state[xj + 1u] + f2 * state[xj + 2u] + f3 * state[xj + 3u];
             if (bs > 1u) {
-                let x1 = xj + BATCH_STRIDE;
+                let x1 = xj + stride;
                 acc1 += f0 * state[x1 + 0u] + f1 * state[x1 + 1u] + f2 * state[x1 + 2u] + f3 * state[x1 + 3u];
             }
             if (bs > 2u) {
-                let x2 = xj + 2u * BATCH_STRIDE;
+                let x2 = xj + 2u * stride;
                 acc2 += f0 * state[x2 + 0u] + f1 * state[x2 + 1u] + f2 * state[x2 + 2u] + f3 * state[x2 + 3u];
             }
             if (bs > 3u) {
-                let x3 = xj + 3u * BATCH_STRIDE;
+                let x3 = xj + 3u * stride;
                 acc3 += f0 * state[x3 + 0u] + f1 * state[x3 + 1u] + f2 * state[x3 + 2u] + f3 * state[x3 + 3u];
             }
         }
     }
-    let s0 = subgroupAdd(acc0);
-    if (sg_size == 32u) {
-        if (lane == 0u || lane == 32u) { sg_red[lane >> 5u] = s0; }
-        workgroupBarrier();
-        if (lane == 0u) {
-            var v = sg_red[0] + sg_red[1];
-            if (do_silu) { v = v / (1.0 + exp(-v)); }
-            state[op.y_off + m] = v;
-        }
-    } else if (lane == 0u) {
-        var v = s0;
-        if (do_silu) { v = v / (1.0 + exp(-v)); }
-        state[op.y_off + m] = v;
+    return vec4<f32>(acc0, acc1, acc2, acc3);
+}
+
+// Fast 1-row kernel for small/medium matrices.
+@compute @workgroup_size(64, 1, 1)
+fn q8_matvec_1row(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let m = wid.x;
+    if (m >= op.m_rows) { return; }
+    let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
+    let acc = q8_row_partials(m, lid.x, op.x_off, BATCH_STRIDE, bs);
+    var sum = reduce_q8(acc, bs, lid.x, sg_size, 0u);
+    if (lid.x == 0u) {
+        if ((op.k_cols & 0x80000000u) != 0u) { sum = sum / (vec4<f32>(1.0) + exp(-sum)); }
+        write_q8(op.y_off + m, BATCH_STRIDE, bs, sum);
     }
-    if (bs > 1u) {
-        let s1 = subgroupAdd(acc1);
-        if (sg_size == 32u) {
-            if (lane == 0u || lane == 32u) { sg_red[lane >> 5u] = s1; }
-            workgroupBarrier();
-            if (lane == 0u) {
-                var v = sg_red[0] + sg_red[1];
-                if (do_silu) { v = v / (1.0 + exp(-v)); }
-                state[BATCH_STRIDE + op.y_off + m] = v;
-            }
-        } else if (lane == 0u) {
-            var v = s1;
-            if (do_silu) { v = v / (1.0 + exp(-v)); }
-            state[BATCH_STRIDE + op.y_off + m] = v;
-        }
-    }
-    if (bs > 2u) {
-        let s2 = subgroupAdd(acc2);
-        if (sg_size == 32u) {
-            if (lane == 0u || lane == 32u) { sg_red[lane >> 5u] = s2; }
-            workgroupBarrier();
-            if (lane == 0u) {
-                var v = sg_red[0] + sg_red[1];
-                if (do_silu) { v = v / (1.0 + exp(-v)); }
-                state[2u * BATCH_STRIDE + op.y_off + m] = v;
-            }
-        } else if (lane == 0u) {
-            var v = s2;
-            if (do_silu) { v = v / (1.0 + exp(-v)); }
-            state[2u * BATCH_STRIDE + op.y_off + m] = v;
-        }
-    }
-    if (bs > 3u) {
-        let s3 = subgroupAdd(acc3);
-        if (sg_size == 32u) {
-            if (lane == 0u || lane == 32u) { sg_red[lane >> 5u] = s3; }
-            workgroupBarrier();
-            if (lane == 0u) {
-                var v = sg_red[0] + sg_red[1];
-                if (do_silu) { v = v / (1.0 + exp(-v)); }
-                state[3u * BATCH_STRIDE + op.y_off + m] = v;
-            }
-        } else if (lane == 0u) {
-            var v = s3;
-            if (do_silu) { v = v / (1.0 + exp(-v)); }
-            state[3u * BATCH_STRIDE + op.y_off + m] = v;
-        }
+}
+
+// Qwen4 MTP: project each HC stream with the same 2048x2048 fc_hidden,
+// then add the fc_embedding result independently to each stream.
+@compute @workgroup_size(64, 1, 1)
+fn q8_mtp_hidden(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+) {
+    let b_off = wid.y * BATCH_STRIDE;
+    let acc = q8_row_partials(wid.x, lid.x, b_off + op.x_off, 2048u, 4u);
+    let sum = reduce_q8(acc, 4u, lid.x, sg_size, 0u);
+    if (lid.x == 0u) {
+        let embedding = state[b_off + op.aux_off + wid.x];
+        write_q8(b_off + op.y_off + wid.x, 2048u, 4u, sum + vec4<f32>(embedding));
     }
 }
 
@@ -533,43 +473,9 @@ fn q8_matvec_multi(
             }
         }
 
-        let s0 = subgroupAdd(acc0);
-        if (sg_size == 32u) {
-            if (lane == 0u || lane == 32u) { sg_red[sub_id * 2u + (lane >> 5u)] = s0; }
-            workgroupBarrier();
-            if (lane == 0u && mg < mop.total_rows) { state[mop.y_offs[t_idx] + local_m] = sg_red[sub_id * 2u] + sg_red[sub_id * 2u + 1u]; }
-        } else {
-            if (lane == 0u && mg < mop.total_rows) { state[mop.y_offs[t_idx] + local_m] = s0; }
-        }
-        if (bs > 1u) {
-            let s1 = subgroupAdd(acc1);
-            if (sg_size == 32u) {
-                if (lane == 0u || lane == 32u) { sg_red[sub_id * 2u + (lane >> 5u)] = s1; }
-                workgroupBarrier();
-                if (lane == 0u && mg < mop.total_rows) { state[BATCH_STRIDE + mop.y_offs[t_idx] + local_m] = sg_red[sub_id * 2u] + sg_red[sub_id * 2u + 1u]; }
-            } else {
-                if (lane == 0u && mg < mop.total_rows) { state[BATCH_STRIDE + mop.y_offs[t_idx] + local_m] = s1; }
-            }
-        }
-        if (bs > 2u) {
-            let s2 = subgroupAdd(acc2);
-            if (sg_size == 32u) {
-                if (lane == 0u || lane == 32u) { sg_red[sub_id * 2u + (lane >> 5u)] = s2; }
-                workgroupBarrier();
-                if (lane == 0u && mg < mop.total_rows) { state[2u * BATCH_STRIDE + mop.y_offs[t_idx] + local_m] = sg_red[sub_id * 2u] + sg_red[sub_id * 2u + 1u]; }
-            } else {
-                if (lane == 0u && mg < mop.total_rows) { state[2u * BATCH_STRIDE + mop.y_offs[t_idx] + local_m] = s2; }
-            }
-        }
-        if (bs > 3u) {
-            let s3 = subgroupAdd(acc3);
-            if (sg_size == 32u) {
-                if (lane == 0u || lane == 32u) { sg_red[sub_id * 2u + (lane >> 5u)] = s3; }
-                workgroupBarrier();
-                if (lane == 0u && mg < mop.total_rows) { state[3u * BATCH_STRIDE + mop.y_offs[t_idx] + local_m] = sg_red[sub_id * 2u] + sg_red[sub_id * 2u + 1u]; }
-            } else {
-                if (lane == 0u && mg < mop.total_rows) { state[3u * BATCH_STRIDE + mop.y_offs[t_idx] + local_m] = s3; }
-            }
+        let sum = reduce_q8(vec4<f32>(acc0, acc1, acc2, acc3), bs, lane, sg_size, iter_p * 4u + sub_id);
+        if (lane == 0u && mg < mop.total_rows) {
+            write_q8(mop.y_offs[t_idx] + local_m, BATCH_STRIDE, bs, sum);
         }
     }
 }

@@ -3,7 +3,7 @@ mod gpu_runner;
 mod loader;
 
 use forward::{AwqCalibCollector, Qwen4Runtime};
-use gpu_runner::GpuRunner;
+use gpu_runner::{GpuRunner, MAX_BATCH, MAX_SEQ};
 use loader::LoadedModel;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
@@ -15,6 +15,18 @@ struct ServeRequest {
     tokens: Vec<usize>,
     #[serde(default = "default_max_new")]
     max_new_tokens: usize,
+    #[serde(default)]
+    speculation: Speculation,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Speculation {
+    #[default]
+    Auto,
+    Off,
+    Ngram,
+    Mtp,
 }
 
 fn default_max_new() -> usize {
@@ -25,6 +37,151 @@ fn default_max_new() -> usize {
 struct ServeResponse {
     generated_tokens: Vec<usize>,
     elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decode: Option<DecodeStats>,
+}
+
+#[derive(Default, Serialize)]
+struct DecodeStats {
+    ms: f64,
+    ngram_proposed: usize,
+    ngram_accepted: usize,
+    mtp_proposed: usize,
+    mtp_accepted: usize,
+}
+
+fn is_stop(token: usize) -> bool {
+    matches!(token, 248044 | 248046)
+}
+
+fn ngram_draft(history: &[usize], limit: usize) -> &[usize] {
+    for n in [3, 2] {
+        if history.len() <= n { continue; }
+        let suffix = history.len() - n;
+        for i in (0..suffix).rev() {
+            if history[i..i + n] == history[suffix..] {
+                let start = i + n;
+                let tail = &history[start..(start + limit).min(history.len())];
+                let len = tail.iter().position(|&t| is_stop(t)).map_or(tail.len(), |i| i + 1);
+                return &tail[..len];
+            }
+        }
+    }
+    &[]
+}
+
+fn serve_gpu(rt: &mut GpuRunner, req: ServeRequest) -> Result<ServeResponse, String> {
+    let vocab = rt.model.index.tensors["model.language_model.embed_tokens.weight"].shape[0];
+    if req.tokens.is_empty() || req.tokens.len() > MAX_SEQ {
+        return Err(format!("Expected 1..={MAX_SEQ} input tokens"));
+    }
+    if req.tokens.iter().any(|&id| id >= vocab) {
+        return Err(format!("Input token ID is outside vocabulary (size {vocab})"));
+    }
+    if req.speculation == Speculation::Mtp && !rt.has_mtp() {
+        return Err("MTP weights are not loaded".into());
+    }
+    let mut mtp_active = rt.has_mtp() && matches!(req.speculation, Speculation::Mtp | Speculation::Auto);
+    let ngram_active = matches!(req.speculation, Speculation::Ngram | Speculation::Auto);
+    let max_new = req.max_new_tokens.min(MAX_SEQ - req.tokens.len());
+    let t0 = Instant::now();
+    rt.reset_state();
+
+    let mut next_tok = 0;
+    let mut last_lane = 0;
+    let prompt_len = req.tokens.len();
+    for (i, chunk) in req.tokens.chunks(MAX_BATCH).enumerate() {
+        let pos = i * MAX_BATCH;
+        let end = pos + chunk.len();
+        let preds = rt.prefill_batch_gpu(chunk, pos, end == prompt_len);
+        if end == prompt_len {
+            next_tok = *preds.last().unwrap();
+            last_lane = chunk.len() - 1;
+        }
+        if mtp_active {
+            // Row t of the draft cache sees target hidden[t] and input token[t+1].
+            rt.mtp_cache_gpu(&req.tokens[pos + 1..(end + 1).min(prompt_len)], pos, 0);
+        }
+    }
+    if mtp_active {
+        rt.device.poll(wgpu::Maintain::Wait);
+    }
+
+    let mut history = req.tokens;
+    let mut generated = Vec::with_capacity(max_new);
+    let mut pos = prompt_len;
+    let mut stats = DecodeStats::default();
+    let t_dec = Instant::now();
+    'decode: while generated.len() < max_new {
+        generated.push(next_tok);
+        history.push(next_tok);
+        if is_stop(next_tok) || generated.len() == max_new { break; }
+
+        let limit = (max_new - generated.len()).min(MAX_BATCH - 1);
+        let mut batch = [next_tok; MAX_BATCH];
+        let mut n_drafts = 0;
+        if ngram_active {
+            let draft = ngram_draft(&history, limit);
+            n_drafts = draft.len();
+            batch[1..1 + n_drafts].copy_from_slice(draft);
+        }
+        let mtp_draft = mtp_active && n_drafts == 0;
+        if mtp_draft {
+            batch[1] = rt.mtp_draft_gpu(next_tok, pos - 1, last_lane);
+            n_drafts = 1;
+        } else if mtp_active {
+            // Even a step using the n-gram drafter must not leave a hole in MTP KV.
+            rt.mtp_cache_gpu(&[next_tok], pos - 1, last_lane);
+        }
+
+        let batch = &batch[..1 + n_drafts];
+        let preds = rt.verify_batch_gpu(batch, pos);
+        let accepted = batch[1..].iter().zip(&preds).take_while(|(d, p)| d == p).count();
+        if mtp_draft {
+            stats.mtp_proposed += 1;
+            stats.mtp_accepted += accepted;
+            if req.speculation == Speculation::Auto && stats.mtp_proposed >= 8
+                && stats.mtp_accepted * 3 < stats.mtp_proposed {
+                mtp_active = false;
+            }
+        } else {
+            stats.ngram_proposed += n_drafts;
+            stats.ngram_accepted += accepted;
+        }
+
+        let committed = 1 + accepted;
+        for &tok in &batch[1..committed] {
+            generated.push(tok);
+            history.push(tok);
+            if is_stop(tok) { break 'decode; }
+        }
+        if generated.len() == max_new { break; }
+
+        if mtp_active {
+            rt.mtp_cache_gpu(&batch[1..committed], pos, 0);
+        }
+        if committed < batch.len() {
+            rt.restore_linear_snap();
+            last_lane = 0;
+            if accepted != 0 {
+                rt.prefill_batch_gpu(&batch[1..committed], pos + 1, false);
+                last_lane = accepted - 1;
+            }
+        } else {
+            last_lane = committed - 1;
+        }
+        next_tok = preds[accepted];
+        pos += committed;
+    }
+    stats.ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let decoded = generated.len().saturating_sub(1); // First token comes from prefill.
+    eprintln!(
+        "[Serve] Decode: {} tok in {:.1} ms ({:.1} tok/s) | Total: {:.1} ms | MTP {}/{} | N-gram {}/{}",
+        decoded, stats.ms, decoded as f64 * 1000.0 / stats.ms.max(0.001),
+        elapsed_ms, stats.mtp_accepted, stats.mtp_proposed, stats.ngram_accepted, stats.ngram_proposed,
+    );
+    Ok(ServeResponse { generated_tokens: generated, elapsed_ms, decode: Some(stats) })
 }
 
 fn argmax(v: &[f32]) -> usize {
@@ -44,6 +201,7 @@ fn main() {
     let mut model_dir = PathBuf::from("./out_qwen4_e8");
     let mut serve = false;
     let mut bench_breakdown = false;
+    let mut enable_mtp = true;
     let mut dump_awq_calib: Option<PathBuf> = None;
     let mut calib_tokens: Option<Vec<usize>> = None;
 
@@ -60,6 +218,10 @@ fn main() {
             }
             "--bench-breakdown" => {
                 bench_breakdown = true;
+                i += 1;
+            }
+            "--no-mtp" => {
+                enable_mtp = false;
                 i += 1;
             }
             "--dump-awq-calib" if i + 1 < args.len() => {
@@ -105,7 +267,11 @@ fn main() {
         adapter_limits.max_storage_buffer_binding_size / (1024 * 1024),
     );
 
-    let req_features = adapter.features() & wgpu::Features::SUBGROUP;
+    let mut req_features = adapter.features() & wgpu::Features::SUBGROUP;
+    if bench_breakdown {
+        req_features |= adapter.features()
+            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
+    }
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("rx6800_device"),
@@ -130,12 +296,12 @@ fn main() {
 
     let bin_path = model_dir.join("qwen4_e8.bin");
     if bench_breakdown {
-        let mut gpu_rt = GpuRunner::new(model, device, queue, bin_path).expect("Failed to init GpuRunner");
+        let mut gpu_rt = GpuRunner::new(model, device, queue, bin_path, enable_mtp).expect("Failed to init GpuRunner");
         gpu_rt.bench_breakdown();
         return;
     }
     if serve && dump_awq_calib.is_none() {
-        let mut gpu_rt = GpuRunner::new(model, device, queue, bin_path).expect("Failed to init GpuRunner");
+        let mut gpu_rt = GpuRunner::new(model, device, queue, bin_path, enable_mtp).expect("Failed to init GpuRunner");
         let stdin = io::stdin();
         let mut stdout = io::stdout();
         for line in stdin.lock().lines() {
@@ -143,122 +309,12 @@ fn main() {
                 Ok(l) if !l.trim().is_empty() => l,
                 _ => continue,
             };
-            let req: ServeRequest = match serde_json::from_str(&line) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("[Serve] Bad JSON: {e}");
-                    continue;
-                }
-            };
-            gpu_rt.reset_state();
-            let t0 = Instant::now();
-            let mut next_tok = 0usize;
-            let mut pos = 0usize;
-            for chunk in req.tokens.chunks(4) {
-                let preds = gpu_rt.forward_batch_gpu(chunk, pos);
-                next_tok = *preds.last().unwrap();
-                pos += chunk.len();
+            let resp = serde_json::from_str(&line).map_err(|e| format!("Bad JSON: {e}"))
+                .and_then(|req| serve_gpu(&mut gpu_rt, req));
+            match resp {
+                Ok(resp) => writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap()).unwrap(),
+                Err(error) => writeln!(stdout, "{}", serde_json::json!({"error": error})).unwrap(),
             }
-            let mut history = req.tokens.clone();
-            let mut generated = Vec::new();
-            let mut cur_pos = req.tokens.len();
-            let t_dec = Instant::now();
-            let mut mtp_tries = 0usize;
-            let mut mtp_hits = 0usize;
-            while generated.len() < req.max_new_tokens {
-                if next_tok == 248044 || next_tok == 248046 {
-                    generated.push(next_tok);
-                    break;
-                }
-                let rem = req.max_new_tokens - generated.len() - 1;
-                if rem == 0 {
-                    generated.push(next_tok);
-                    break;
-                }
-                // 1) Draft up to 3 tokens via N-gram suffix lookup, or 1 token via MTP (adaptive)
-                let mut drafts: Vec<usize> = Vec::new();
-                let max_d = rem.min(3);
-                history.push(next_tok);
-                'ngram: for n in [3usize, 2usize] {
-                    if history.len() <= n + 1 { continue; }
-                    let pat = &history[history.len() - n..];
-                    for i in (0..history.len() - n - 1).rev() {
-                        if &history[i..i + n] == pat {
-                            let avail = (history.len() - 1 - (i + n)).min(max_d);
-                            if avail > 0 {
-                                drafts.extend_from_slice(&history[i + n..i + n + avail]);
-                                break 'ngram;
-                            }
-                        }
-                    }
-                }
-                let mut used_mtp = false;
-                if drafts.is_empty() && gpu_rt.has_mtp() && (mtp_tries < 6 || mtp_hits * 3 >= mtp_tries) {
-                    if let Some(d0) = gpu_rt.mtp_draft_gpu(next_tok, cur_pos) {
-                        drafts.push(d0);
-                        used_mtp = true;
-                        mtp_tries += 1;
-                    }
-                }
-
-                // 2) Verify [next_tok, drafts...] in ONE batched GPU pass
-                let mut batch = Vec::with_capacity(1 + drafts.len());
-                batch.push(next_tok);
-                batch.extend_from_slice(&drafts);
-                let preds = gpu_rt.forward_batch_gpu(&batch, cur_pos);
-
-                generated.push(next_tok);
-                cur_pos += 1;
-
-                let mut all_accepted = true;
-                for i in 0..drafts.len() {
-                    if preds[i] == drafts[i] {
-                        if used_mtp && i == 0 { mtp_hits += 1; }
-                        generated.push(drafts[i]);
-                        history.push(drafts[i]);
-                        cur_pos += 1;
-                        if drafts[i] == 248044 || drafts[i] == 248046 || generated.len() >= req.max_new_tokens {
-                            all_accepted = false;
-                            if i + 1 < drafts.len() {
-                                gpu_rt.restore_linear_snap();
-                                let _ = gpu_rt.forward_batch_gpu(&drafts[..i + 1], cur_pos - (i + 1));
-                            }
-                            next_tok = 248046;
-                            break;
-                        }
-                    } else {
-                        all_accepted = false;
-                        next_tok = preds[i];
-                        gpu_rt.restore_linear_snap();
-                        if i > 0 {
-                            let _ = gpu_rt.forward_batch_gpu(&drafts[..i], cur_pos - i);
-                        }
-                        break;
-                    }
-                }
-                if all_accepted {
-                    next_tok = *preds.last().unwrap();
-                }
-                if next_tok == 248044 || next_tok == 248046 {
-                    if generated.len() < req.max_new_tokens && *generated.last().unwrap() != next_tok {
-                        generated.push(next_tok);
-                    }
-                    break;
-                }
-            }
-            let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "[Serve] Decode: {} tok in {:.1} ms ({:.1} tok/s) | Total: {:.1} ms",
-                generated.len(),
-                dec_ms,
-                (generated.len() as f64) * 1000.0 / dec_ms.max(0.001),
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-            let resp = ServeResponse {
-                generated_tokens: generated,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            };
-            writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
             stdout.flush().unwrap();
         }
         return;
@@ -312,6 +368,7 @@ fn main() {
             let resp = ServeResponse {
                 generated_tokens: generated,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                decode: None,
             };
             writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
             stdout.flush().unwrap();
