@@ -22,7 +22,7 @@ struct LayerOp {
 @group(0) @binding(6) var<storage, read_write> linear_state_snap: array<u32>;
 
 const BATCH_STRIDE: u32 = 128000u;
-const OFF_BATCH_SIZE: u32 = 1560576u;
+const OFF_BATCH_SIZE: u32 = BATCH_STRIDE - 2u;
 const OFF_SNAPSHOT_COUNT: u32 = OFF_BATCH_SIZE + 1u;
 const OFF_ATTN_CORE: u32 = 62788u;
 const KV_ONLY: u32 = 0xffffffffu;

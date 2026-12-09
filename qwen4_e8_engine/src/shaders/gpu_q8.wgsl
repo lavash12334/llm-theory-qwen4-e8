@@ -25,7 +25,7 @@ struct MultiMatvecOp {
 };
 
 @group(0) @binding(0) var<storage, read_write> state: array<f32>;
-// The tiled entry point alone uses the aligned view, with whole-vector stores.
+// Tiled entry points use aligned views with whole-vector stores.
 @group(0) @binding(0) var<storage, read_write> state4: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> fp_weights: array<u32>;
 @group(0) @binding(2) var<storage, read_write> argmax_out: array<u32>;
@@ -39,7 +39,6 @@ fn read_fp_f32(idx: u32) -> f32 {
 }
 
 @group(1) @binding(0) var<storage, read> slab0: array<u32>;
-// Only the packed entry point uses this aligned view.
 @group(1) @binding(0) var<storage, read> slab0_packed: array<vec4<u32>>;
 @group(1) @binding(1) var<storage, read> slab1: array<u32>;
 @group(1) @binding(2) var<storage, read> slab2: array<u32>;
@@ -95,18 +94,20 @@ struct Q8Tile {
     cols: u32,
 };
 
-fn q8_tile(mg: u32) -> Q8Tile {
+fn q8_tile(mg: u32, first_lane: u32) -> Q8Tile {
+    let b = first_lane * BATCH_STRIDE;
     if (Q8_MERGED) {
         var t_idx = 0u;
         if (mop.n_targets > 1u && mg >= mop.row_starts.y) { t_idx = 1u; }
         if (mop.n_targets > 2u && mg >= mop.row_starts.z) { t_idx = 2u; }
         if (mop.n_targets > 3u && mg >= mop.row_starts.w) { t_idx = 3u; }
         let m = mg - mop.row_starts[t_idx];
-        return Q8Tile(m, (mop.y_offs[t_idx] + m) >> 2u, BATCH_STRIDE >> 2u,
-            mop.scales[t_idx], mop.quants[t_idx], mop.x_off >> 2u, 2048u);
+        return Q8Tile(m, (b + mop.y_offs[t_idx] + m) >> 2u, BATCH_STRIDE >> 2u,
+            mop.scales[t_idx], mop.quants[t_idx], (b + mop.x_off) >> 2u, 2048u);
     }
-    let stride = select(BATCH_STRIDE, LOGITS_STRIDE, op.y_off == OFF_LOGITS) >> 2u;
-    return Q8Tile(mg, (op.y_off + mg) >> 2u, stride, op.scales_off, op.quants_off, op.x_off >> 2u, op.k_cols);
+    let stride = select(BATCH_STRIDE, LOGITS_STRIDE, op.y_off == OFF_LOGITS);
+    return Q8Tile(mg, (first_lane * stride + op.y_off + mg) >> 2u, stride >> 2u,
+        op.scales_off, op.quants_off, (b + op.x_off) >> 2u, op.k_cols);
 }
 
 // Direct-slab projections with four-row-aligned segments. Each logical
@@ -128,7 +129,7 @@ fn q8_matvec_tiled(
     var acc3 = vec4<f32>(0.0);
     var tile: Q8Tile;
     if (valid) {
-        tile = q8_tile(mg);
+        tile = q8_tile(mg, wid.z * Q8_BATCH);
         let sc_stride = tile.cols >> 4u;
         let q_stride = tile.cols >> 2u;
         let sc_off = tile.scales + tile.row * sc_stride;
@@ -177,7 +178,7 @@ fn q8_matvec_packed(
     var acc3 = vec4<f32>(0.0);
     var tile: Q8Tile;
     if (valid) {
-        tile = q8_tile(mg);
+        tile = q8_tile(mg, wid.z * Q8_BATCH);
         let blocks = tile.cols >> 5u;
         let tile_row = tile.row >> 2u;
         let sc_off = (tile.scales >> 4u) + tile_row * (blocks >> 1u);
@@ -252,7 +253,13 @@ var<workgroup> sg_red: array<vec4<f32>, 32>;
 const BATCH_STRIDE: u32 = 128000u;
 const OFF_LOGITS: u32 = 512000u;
 const LOGITS_STRIDE: u32 = 262144u;
-const OFF_BATCH_SIZE: u32 = 1560576u;
+const OFF_BATCH_SIZE: u32 = BATCH_STRIDE - 2u;
+const PROJECTION_TILE_BATCH: u32 = 4u;
+
+fn projection_batch() -> u32 {
+    // All wide dispatches consist of full tiles; a partial tile only occurs at B <= 4.
+    return clamp(u32(state[OFF_BATCH_SIZE]), 1u, PROJECTION_TILE_BATCH);
+}
 
 fn sum_q8_subgroup(acc: vec4<f32>, bs: u32) -> vec4<f32> {
     var sum = vec4<f32>(subgroupAdd(acc.x), 0.0, 0.0, 0.0);
@@ -292,14 +299,16 @@ fn q8_matvec_state(
     let wg_row_base = (wid.x + wid.y * 65535u) * 16u;
     let sub_id = tid >> 6u;     // 0..3
     let lane = tid & 63u;       // 0..63
-    let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
+    let bs = projection_batch();
+    let first_lane = wid.z * PROJECTION_TILE_BATCH;
+    let x_off = first_lane * BATCH_STRIDE + op.x_off;
     let is_logits = op.y_off == OFF_LOGITS;
     let y_stride = select(BATCH_STRIDE, LOGITS_STRIDE, is_logits);
 
     let use_smem = op.k_cols <= 2048u;
     if (use_smem) {
         for (var i = tid; i < op.k_cols; i += 256u) {
-            smem_x[i] = state[op.x_off + i];
+            smem_x[i] = state[x_off + i];
         }
         workgroupBarrier();
     }
@@ -332,19 +341,19 @@ fn q8_matvec_state(
                     if (use_smem) {
                         acc0 += f0 * smem_x[xj + 0u] + f1 * smem_x[xj + 1u] + f2 * smem_x[xj + 2u] + f3 * smem_x[xj + 3u];
                     } else {
-                        let gx = op.x_off + xj;
+                        let gx = x_off + xj;
                         acc0 += f0 * state[gx + 0u] + f1 * state[gx + 1u] + f2 * state[gx + 2u] + f3 * state[gx + 3u];
                     }
                     if (bs > 1u) {
-                        let gx1 = BATCH_STRIDE + op.x_off + xj;
+                        let gx1 = BATCH_STRIDE + x_off + xj;
                         acc1 += f0 * state[gx1 + 0u] + f1 * state[gx1 + 1u] + f2 * state[gx1 + 2u] + f3 * state[gx1 + 3u];
                     }
                     if (bs > 2u) {
-                        let gx2 = 2u * BATCH_STRIDE + op.x_off + xj;
+                        let gx2 = 2u * BATCH_STRIDE + x_off + xj;
                         acc2 += f0 * state[gx2 + 0u] + f1 * state[gx2 + 1u] + f2 * state[gx2 + 2u] + f3 * state[gx2 + 3u];
                     }
                     if (bs > 3u) {
-                        let gx3 = 3u * BATCH_STRIDE + op.x_off + xj;
+                        let gx3 = 3u * BATCH_STRIDE + x_off + xj;
                         acc3 += f0 * state[gx3 + 0u] + f1 * state[gx3 + 1u] + f2 * state[gx3 + 2u] + f3 * state[gx3 + 3u];
                     }
                 }
@@ -353,7 +362,7 @@ fn q8_matvec_state(
 
         let sum = reduce_q8(vec4<f32>(acc0, acc1, acc2, acc3), bs, lane, sg_size, iter_p * 4u + sub_id);
         if (lane == 0u && m < op.m_rows) {
-            write_q8(op.y_off + m, y_stride, bs, sum);
+            write_q8(first_lane * y_stride + op.y_off + m, y_stride, bs, sum);
         }
     }
 }
@@ -409,12 +418,13 @@ fn q8_matvec_1row(
 ) {
     let m = wid.x;
     if (m >= op.m_rows) { return; }
-    let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
-    let acc = q8_row_partials(m, lid.x, op.x_off, BATCH_STRIDE, bs);
+    let bs = projection_batch();
+    let b_off = wid.z * PROJECTION_TILE_BATCH * BATCH_STRIDE;
+    let acc = q8_row_partials(m, lid.x, b_off + op.x_off, BATCH_STRIDE, bs);
     var sum = reduce_q8(acc, bs, lid.x, sg_size, 0u);
     if (lid.x == 0u) {
         if ((op.k_cols & 0x80000000u) != 0u) { sum = sum / (vec4<f32>(1.0) + exp(-sum)); }
-        write_q8(op.y_off + m, BATCH_STRIDE, bs, sum);
+        write_q8(b_off + op.y_off + m, BATCH_STRIDE, bs, sum);
     }
 }
 
@@ -501,7 +511,9 @@ fn fp_matvec_state(
     let m = wid.x + wid.y * 65535u;
     if (m >= op.m_rows) { return; }
     let tid = lid.x;
-    let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
+    let bs = projection_batch();
+    let b_off = wid.z * PROJECTION_TILE_BATCH * BATCH_STRIDE;
+    let x_off = b_off + op.x_off;
 
     let w_base = op.scales_off + m * op.k_cols;
     var acc0: f32 = 0.0;
@@ -510,10 +522,10 @@ fn fp_matvec_state(
     var acc3: f32 = 0.0;
     for (var c = tid; c < op.k_cols; c += 64u) {
         let w = read_fp_f32(w_base + c);
-        acc0 += w * state[op.x_off + c];
-        if (bs > 1u) { acc1 += w * state[BATCH_STRIDE + op.x_off + c]; }
-        if (bs > 2u) { acc2 += w * state[2u * BATCH_STRIDE + op.x_off + c]; }
-        if (bs > 3u) { acc3 += w * state[3u * BATCH_STRIDE + op.x_off + c]; }
+        acc0 += w * state[x_off + c];
+        if (bs > 1u) { acc1 += w * state[BATCH_STRIDE + x_off + c]; }
+        if (bs > 2u) { acc2 += w * state[2u * BATCH_STRIDE + x_off + c]; }
+        if (bs > 3u) { acc3 += w * state[3u * BATCH_STRIDE + x_off + c]; }
     }
 
     for (var b = 0u; b < bs; b += 1u) {
@@ -534,7 +546,7 @@ fn fp_matvec_state(
         if (tid < 2u)  { red[tid] += red[tid + 2u]; }
         workgroupBarrier();
         if (tid == 0u) {
-            state[b * BATCH_STRIDE + op.y_off + m] = red[0] + red[1];
+            state[b_off + b * BATCH_STRIDE + op.y_off + m] = red[0] + red[1];
         }
         workgroupBarrier();
     }
@@ -594,12 +606,14 @@ fn q8_matvec_multi(
     let wg_row_base = (wid.x + wid.y * 65535u) * 16u;
     let sub_id = tid >> 6u;
     let lane = tid & 63u;
-    let bs = max(1u, u32(state[OFF_BATCH_SIZE]));
+    let bs = projection_batch();
+    let b_off = wid.z * PROJECTION_TILE_BATCH * BATCH_STRIDE;
+    let x_off = b_off + mop.x_off;
 
     let use_smem = mop.k_cols <= 2048u;
     if (use_smem) {
         for (var i = tid; i < mop.k_cols; i += 256u) {
-            smem_x[i] = state[mop.x_off + i];
+            smem_x[i] = state[x_off + i];
         }
         workgroupBarrier();
     }
@@ -644,19 +658,19 @@ fn q8_matvec_multi(
                     if (use_smem) {
                         acc0 += f0 * smem_x[xj + 0u] + f1 * smem_x[xj + 1u] + f2 * smem_x[xj + 2u] + f3 * smem_x[xj + 3u];
                     } else {
-                        let gx = mop.x_off + xj;
+                        let gx = x_off + xj;
                         acc0 += f0 * state[gx + 0u] + f1 * state[gx + 1u] + f2 * state[gx + 2u] + f3 * state[gx + 3u];
                     }
                     if (bs > 1u) {
-                        let gx1 = BATCH_STRIDE + mop.x_off + xj;
+                        let gx1 = BATCH_STRIDE + x_off + xj;
                         acc1 += f0 * state[gx1 + 0u] + f1 * state[gx1 + 1u] + f2 * state[gx1 + 2u] + f3 * state[gx1 + 3u];
                     }
                     if (bs > 2u) {
-                        let gx2 = 2u * BATCH_STRIDE + mop.x_off + xj;
+                        let gx2 = 2u * BATCH_STRIDE + x_off + xj;
                         acc2 += f0 * state[gx2 + 0u] + f1 * state[gx2 + 1u] + f2 * state[gx2 + 2u] + f3 * state[gx2 + 3u];
                     }
                     if (bs > 3u) {
-                        let gx3 = 3u * BATCH_STRIDE + mop.x_off + xj;
+                        let gx3 = 3u * BATCH_STRIDE + x_off + xj;
                         acc3 += f0 * state[gx3 + 0u] + f1 * state[gx3 + 1u] + f2 * state[gx3 + 2u] + f3 * state[gx3 + 3u];
                     }
                 }
@@ -665,7 +679,7 @@ fn q8_matvec_multi(
 
         let sum = reduce_q8(vec4<f32>(acc0, acc1, acc2, acc3), bs, lane, sg_size, iter_p * 4u + sub_id);
         if (lane == 0u && mg < mop.total_rows) {
-            write_q8(mop.y_offs[t_idx] + local_m, BATCH_STRIDE, bs, sum);
+            write_q8(b_off + mop.y_offs[t_idx] + local_m, BATCH_STRIDE, bs, sum);
         }
     }
 }

@@ -1,20 +1,35 @@
 mod csr_index;
+mod dn_ssm;
 mod e8_med;
+mod mtp_probe;
+mod paged_kv;
+mod qsa;
+mod qsa_index;
 mod routing;
 mod timing;
 
 pub(crate) use routing::RoutingStats;
+pub(crate) use mtp_probe::{MtpAlignedReport, MtpChainReport};
+pub(crate) use paged_kv::{PagedKvReport, MAX_DENSE_SEQ};
+pub(crate) use qsa::{QsaReport, DEFAULT_QSA_RAM_MB, DEFAULT_QSA_SEQ, MAX_QSA_SEQ};
+pub(crate) use timing::decode::DecodeProfile;
 use routing::{RoutingProbe, ROUTE_WORDS, TARGET_LAYERS};
 
-use crate::loader::{ExpertMeta, LoadedModel, ModelIndex};
+use crate::loader::q8_pack::{self, ATTN_INPUTS, DN_INPUTS, SHARED_INPUTS};
+use crate::loader::{create_buffer, create_upload_target, initialized_buffer, log_current_vram, ExpertMeta, GpuAllocError,
+    LoadedModel, ModelIndex, StartupUpload};
 use bytemuck::{Pod, Zeroable};
 use half::f16;
 use memmap2::Mmap;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::num::NonZeroU64;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
-use timing::{ForwardStats, ForwardTiming};
+use timing::decode::{DecodeTiming, Stage};
+use timing::{ForwardMarkers, ForwardStats, ForwardTiming};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -144,31 +159,39 @@ const OFF_PLE_K: u32 = 107600;            // 8192
 const OFF_PLE_V: u32 = 115792;            // 2048
 const BATCH_STRIDE: u32 = 128000;
 const OFF_LOGITS: u32 = 512000;           // 4 * 262144
-const OFF_BATCH_SIZE: u32 = 1560576;
-const OFF_E8_PAIR_ROUTES: u32 = OFF_BATCH_SIZE + 16; // 16 f32 indices (gpu_e8.wgsl)
-const STATE_TOTAL_F32: u64 = OFF_E8_PAIR_ROUTES as u64 + 16;
+const OFF_BATCH_SIZE: u32 = BATCH_STRIDE - 2; // Batch and snapshot counts in lane 0's padding.
+const STATE_TOTAL_F32: u64 = OFF_LOGITS as u64 + MAX_BATCH as u64 * 262144;
 
 const OPS_STRIDE: u64 = 256;
-pub const MAX_BATCH: usize = 4;
-pub const MAX_SEQ: usize = 512;
+pub const MAX_BATCH: usize = 4; // Logits, verifier, and rollback width.
+const QSA_PREFILL_BATCH: usize = 16; // Only used without logits or snapshots.
+pub const DEFAULT_MAX_SEQ: usize = 512;
 pub const STOP_TOKENS: [usize; 2] = [248044, 248046];
-const MTP_SHORTLIST_ROWS: usize = 32768;
+pub(crate) const MTP_SHORTLIST_ROWS: usize = 32768;
+const DEFAULT_HEAD_RANGES: [(usize, usize); 1] = [(0, MTP_SHORTLIST_ROWS)];
+// First 16k IDs, then the 16 1024-row bands with the most Cyrillic
+// tokens in the local tokenizer, coalesced and ordered by token ID.
+// bench_decode_tuning.py reproduces these ranges without using frozen outputs.
+const CYRILLIC_HEAD_RANGES: [(usize, usize); 5] = [
+    (0, 16384), (145 * 1024, 7 * 1024), (154 * 1024, 2 * 1024),
+    (166 * 1024, 6 * 1024), (178 * 1024, 1024),
+];
 const MAX_SLABS: usize = 12;
-const KV_LAYER_FLOATS: u32 = 2 * MAX_SEQ as u32 * 512;
-const E8_DOWN_TILE_ROWS: u32 = 4;
+const KV_LAYER_FLOATS: u32 = 2 * DEFAULT_MAX_SEQ as u32 * 512;
+const E8_TILE_ROWS: u32 = 4;
 
 #[derive(Clone, Copy)]
 struct MoeDirect {
     slab: usize,
     is_high: bool,
-    tile_down: bool,
+    tile_rows: bool,
 }
 
 struct MoePipelines {
     gate_up: wgpu::ComputePipeline,
+    gate_up_tiled: Option<wgpu::ComputePipeline>,
     down: wgpu::ComputePipeline,
     down_tiled: Option<wgpu::ComputePipeline>,
-    pair: Option<[wgpu::ComputePipeline; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,6 +201,29 @@ enum Q8Layout {
     Packed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VerifierKernel {
+    Legacy,
+    SsmRetain,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VerifierKernels {
+    retain_ssm: bool,
+}
+
+impl VerifierKernels {
+    const LEGACY: Self = Self { retain_ssm: false };
+    pub(crate) const OPT_IN: Self = Self { retain_ssm: true };
+}
+
+impl VerifierKernel {
+    pub(crate) fn kernels(self) -> VerifierKernels {
+        if self == Self::SsmRetain { VerifierKernels::OPT_IN } else { VerifierKernels::LEGACY }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum OpCmd {
     Q8Matvec { slot: u32, m: u32, slab: u32, layout: Q8Layout },
@@ -185,6 +231,7 @@ enum OpCmd {
     FpMatvec { slot: u32, m: u32 },
     Argmax { slot: u32 },
     Fwht { slot: u32, count: u32 },
+    SwigluFwhtDown { slot: u32 },
     MoeGateUp8 { slot: u32, m: u32, direct: Option<MoeDirect> },
     MoeDown8 { slot: u32, m: u32, direct: Option<MoeDirect> },
     HcNormDiv { slot: u32 },
@@ -208,6 +255,7 @@ struct MtpData {
     commands: Vec<OpCmd>,
     head_start: usize,
     shortlist_head: Vec<OpCmd>,
+    cyrillic_head: Option<Vec<OpCmd>>,
     kv_commands: Vec<OpCmd>,
     pre_fc_slot: (u32, LayerOp),
     fa_qk_slot: (u32, LayerOp),
@@ -216,15 +264,58 @@ struct MtpData {
     next_pos: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RecursiveHead {
+    #[default]
+    Shortlist,
+    Full,
+    Cyrillic,
+}
+
+impl RecursiveHead {
+    /// Select the alternate shortlist only when the verified output recently
+    /// used IDs in its extra bands; never use tentative drafts as evidence.
+    pub(crate) fn for_verified_suffix(self, verified: &[usize]) -> Self {
+        if self != Self::Cyrillic { return self; }
+        let hits = verified.iter().rev().take(16).filter(|&&id| {
+            CYRILLIC_HEAD_RANGES[1..].iter().any(|&(start, len)| (start..start + len).contains(&id))
+        }).take(2).count();
+        if hits == 2 { Self::Cyrillic } else { Self::Shortlist }
+    }
+
+    fn token(self, raw: usize) -> usize {
+        if self == Self::Full { return raw; }
+        if raw >= MTP_SHORTLIST_ROWS { return STOP_TOKENS[raw - MTP_SHORTLIST_ROWS]; }
+        if self == Self::Shortlist { return raw; }
+        let mut row = raw;
+        for (start, len) in CYRILLIC_HEAD_RANGES {
+            if row < len { return start + row; }
+            row -= len;
+        }
+        unreachable!("invalid Cyrillic shortlist row {raw}")
+    }
+}
+
+impl MtpData {
+    fn draft_parts(&self, head: RecursiveHead) -> (&[OpCmd], &[OpCmd]) {
+        let (block, full_head) = self.commands.split_at(self.head_start);
+        (block, match head {
+            RecursiveHead::Shortlist => &self.shortlist_head,
+            RecursiveHead::Full => full_head,
+            RecursiveHead::Cyrillic => self.cyrillic_head.as_deref().expect("Cyrillic head is diagnostic-only"),
+        })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MtpPass {
     Cache,
-    Draft,
-    ShortDraft,
+    Draft(RecursiveHead),
 }
 
 pub struct GpuRunner {
-    pub model: LoadedModel,
+    pub model: Arc<LoadedModel>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub bin_mmap: Mmap,
@@ -240,7 +331,7 @@ pub struct GpuRunner {
     p_fp: wgpu::ComputePipeline,
     p_argmax: wgpu::ComputePipeline,
     p_fwht: wgpu::ComputePipeline,
-    p_fwht_pair: Option<wgpu::ComputePipeline>,
+    swiglu_fwht: Option<(wgpu::ComputePipeline, wgpu::BindGroup)>,
     p_moe: MoePipelines,
     p_moe_direct: Option<[MoePipelines; 2]>,
     p_moe_reduce: wgpu::ComputePipeline,
@@ -251,6 +342,7 @@ pub struct GpuRunner {
     p_ple: wgpu::ComputePipeline,
     p_dn_conv: wgpu::ComputePipeline,
     p_dn_ssm: wgpu::ComputePipeline,
+    p_dn_ssm_retain: Option<wgpu::ComputePipeline>,
     p_fa_qk: wgpu::ComputePipeline,
     p_fa_gqa: wgpu::ComputePipeline,
     p_router: wgpu::ComputePipeline,
@@ -262,9 +354,12 @@ pub struct GpuRunner {
 
     // Persistent GPU buffers & BindGroups
     state_buf: wgpu::Buffer,
-    kv_cache_buf: wgpu::Buffer,
+    max_seq: usize,
+    paged_kv: Option<paged_kv::PagedKv>,
+    qsa: Option<qsa::Qsa>,
     linear_state_buf: wgpu::Buffer,
     linear_state_snap_buf: wgpu::Buffer,
+    pending_linear_snap: Option<usize>,
     ops_buf: wgpu::Buffer,
     argmax_buf: wgpu::Buffer,
     readback_buf: wgpu::Buffer,
@@ -292,6 +387,34 @@ pub struct GpuRunner {
     ple_snaps: [[i64; 2]; MAX_BATCH - 1],
 
     mtp: Option<MtpData>,
+    mtp_vram_fallback: bool,
+    decode_timing: Option<DecodeTiming>,
+}
+
+enum InitError {
+    Allocation(GpuAllocError),
+    Other(String),
+}
+
+impl From<GpuAllocError> for InitError {
+    fn from(error: GpuAllocError) -> Self { Self::Allocation(error) }
+}
+
+impl From<String> for InitError {
+    fn from(error: String) -> Self { Self::Other(error) }
+}
+
+impl From<&str> for InitError {
+    fn from(error: &str) -> Self { Self::Other(error.into()) }
+}
+
+impl std::fmt::Display for InitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Allocation(error) => std::fmt::Display::fmt(error, f),
+            Self::Other(error) => f.write_str(error),
+        }
+    }
 }
 
 impl GpuRunner {
@@ -299,15 +422,55 @@ impl GpuRunner {
         model: LoadedModel,
         device: wgpu::Device,
         queue: wgpu::Queue,
-        bin_path: std::path::PathBuf,
+        bin_path: PathBuf,
+        upload: StartupUpload,
         enable_mtp: bool,
         trace_routing: bool,
+        max_seq: usize,
         kv_host: bool,
+        qsa_ram_budget: Option<usize>,
+        bench_mtp: bool,
     ) -> Result<Self, String> {
-        if model.slabs.is_empty() || model.slabs.len() > MAX_SLABS {
-            return Err(format!("GpuRunner needs 1..={MAX_SLABS} VRAM slabs, got {}", model.slabs.len()));
+        // A target-only retry reuses the target slabs; the failed attempt has
+        // dropped all MTP references before the second allocation pass.
+        let model = Arc::new(model);
+        let can_retry = qsa_ram_budget.is_some() && enable_mtp
+            && bin_path.with_file_name("mtp_e8.index.json").is_file()
+            && bin_path.with_file_name("mtp_e8.bin").is_file();
+        let attempt = Self::try_new(Arc::clone(&model), device.clone(), queue.clone(), &bin_path, upload,
+            enable_mtp, trace_routing, max_seq, kv_host, qsa_ram_budget, bench_mtp);
+        if let Err(InitError::Allocation(ref error)) = attempt {
+            if can_retry && error.is_oom() {
+                eprintln!("[QSA] {error}; retrying the same window without resident MTP (automatic speculation uses n-gram)");
+                device.poll(wgpu::Maintain::Wait);
+                let upload = StartupUpload::new(&device).map_err(|e| e.to_string())?;
+                let mut rt = Self::try_new(model, device, queue, &bin_path, upload, false, trace_routing,
+                    max_seq, kv_host, qsa_ram_budget, bench_mtp)
+                    .map_err(|e| format!("Target-only retry failed: {e}"))?;
+                rt.mtp_vram_fallback = true;
+                return Ok(rt);
+            }
         }
-        let bin_file = File::open(&bin_path).map_err(|e| e.to_string())?;
+        attempt.map_err(|e| e.to_string())
+    }
+
+    fn try_new(
+        model: Arc<LoadedModel>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        bin_path: &std::path::Path,
+        mut upload: StartupUpload,
+        enable_mtp: bool,
+        trace_routing: bool,
+        max_seq: usize,
+        kv_host: bool,
+        qsa_ram_budget: Option<usize>,
+        bench_mtp: bool,
+    ) -> Result<Self, InitError> {
+        if model.slabs.is_empty() || model.slabs.len() > MAX_SLABS {
+            return Err(format!("GpuRunner needs 1..={MAX_SLABS} VRAM slabs, got {}", model.slabs.len()).into());
+        }
+        let bin_file = File::open(bin_path).map_err(|e| e.to_string())?;
         let bin_mmap = unsafe { Mmap::map(&bin_file) }.map_err(|e| e.to_string())?;
 
         // 1) Pack all FP16/FP32 tensors into one contiguous f16 fp_weights_buf (saves 83.5 MiB VRAM!)
@@ -352,6 +515,7 @@ impl GpuRunner {
         let mtp_bin_path = bin_path.parent().unwrap().join("mtp_e8.bin");
         let mtp_slab_idx = model.slabs.len() as u32;
         let mut mtp_loaded = None;
+        let mut mtp_packed_q8 = Default::default();
         if enable_mtp && mtp_idx_path.exists() && mtp_bin_path.exists() {
             if model.slabs.len() == MAX_SLABS {
                 return Err("No free storage binding for MTP; use --no-mtp".into());
@@ -362,24 +526,13 @@ impl GpuRunner {
             let mtp_mmap = unsafe { Mmap::map(&mtp_file) }.map_err(|e| e.to_string())?;
             let size = mtp_mmap.len() as u64;
             if size == 0 || size % 4 != 0 || size > device.limits().max_storage_buffer_binding_size as u64 {
-                return Err(format!("MTP weights do not fit in an aligned storage buffer ({size} bytes)"));
+                return Err(format!("MTP weights do not fit in an aligned storage buffer ({size} bytes)").into());
             }
-            device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let slab = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("mtp_weights"),
-                size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            if let Some(e) = pollster::block_on(device.pop_error_scope()) {
-                return Err(format!("Cannot allocate MTP weights: {e}; use --no-mtp"));
-            }
-            const UPLOAD_CHUNK: usize = 32 * 1024 * 1024;
-            for (i, chunk) in mtp_mmap.chunks(UPLOAD_CHUNK).enumerate() {
-                queue.write_buffer(&slab, (i * UPLOAD_CHUNK) as u64, chunk);
-                queue.submit(None);
-                device.poll(wgpu::Maintain::Wait);
-            }
+            upload.log_vram(&device, "before MTP weights");
+            let slab = create_upload_target(&device, "mtp_weights", size)?;
+            mtp_packed_q8 = model.upload_mtp_weights(&mtp_index, &mtp_mmap, &slab, &device, &queue, &mut upload)?;
+            device.poll(wgpu::Maintain::Wait);
+            upload.log_vram(&device, "after MTP weights");
             for (name, meta) in &mtp_index.tensors {
                 if meta.quant == "FP16" {
                     let off = meta.offset as usize;
@@ -397,27 +550,21 @@ impl GpuRunner {
 
         if fp_data.len() % 2 != 0 { fp_data.push(0); }
         let fp_bytes = (fp_data.len() * 2) as u64;
-        let fp_weights_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fp_weights"),
-            size: fp_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&fp_weights_buf, 0, bytemuck::cast_slice(&fp_data));
-        queue.submit(None);
+        let fp_weights_buf = create_upload_target(&device, "fp_weights", fp_bytes)?;
+        upload.upload(&device, &queue, &fp_weights_buf, 0, bytemuck::cast_slice(&fp_data))?;
+        drop(fp_data);
         device.poll(wgpu::Maintain::Wait);
 
         // 2) Pack expert metadata, Hadamard signs and packed CSR row offsets.
         let mut expert_metas: Vec<ExpertGpuMeta> = Vec::with_capacity(40 * 2 * 256);
         let mut expert_aux: Vec<u32> = Vec::new();
-        let e8_fast = std::env::var("QWEN4_E8_FAST");
-        let e8_direct = matches!(e8_fast.as_deref(), Ok("direct" | "all"));
-        let e8_med_lut = matches!(e8_fast.as_deref(), Ok("med" | "all"));
-        let e8_down_tile = std::env::var("QWEN4_E8_DOWN_TILE").as_deref() == Ok("1");
-        let e8_pair = std::env::var("QWEN4_E8_PAIR").as_deref() == Ok("1");
-        if e8_pair && !(e8_direct && e8_med_lut) {
-            return Err("QWEN4_E8_PAIR=1 requires QWEN4_E8_FAST=all".into());
-        }
+        let e8_fast = std::env::var("QWEN4_E8_FAST").unwrap_or_else(|_| "all".into());
+        let e8_direct = matches!(e8_fast.as_str(), "direct" | "all");
+        let e8_med_lut = matches!(e8_fast.as_str(), "med" | "all");
+        let fast_default = |name| std::env::var(name).map_or(true, |v| v == "1");
+        let e8_down_tile = fast_default("QWEN4_E8_DOWN_TILE");
+        let e8_gate_up_tile = fast_default("QWEN4_E8_GATE_UP_TILE");
+        let fuse_down_fwht = fast_default("QWEN4_E8_FUSE_DOWN_FWHT");
         if e8_med_lut {
             // The shader addresses the digit table from the start of expert_aux.
             expert_aux.extend(e8_med::digit_table());
@@ -430,7 +577,7 @@ impl GpuRunner {
                 let name = format!("model.language_model.layers.{l}.mlp.experts.{proj}");
                 let meta = model.index.tensors.get(&name).ok_or_else(|| format!("Missing {name}"))?;
                 if meta.experts.len() != 256 {
-                    return Err(format!("Expected 256 experts in {name}"));
+                    return Err(format!("Expected 256 experts in {name}").into());
                 }
                 is_high_map.insert(name.clone(), if meta.quant == "E8_HIGH" { 1 } else { 0 });
                 signs_off_map.insert(name.clone(), expert_aux.len() as u32);
@@ -456,11 +603,11 @@ impl GpuRunner {
                 signs_off_map.insert(name.clone(), expert_aux.len() as u32);
                 expert_aux.extend(meta.hadamard_signs.iter().map(|&s| f32::from(s).to_bits()));
                 if meta.experts.len() != 256 {
-                    return Err(format!("Expected 256 experts in {name}"));
+                    return Err(format!("Expected 256 experts in {name}").into());
                 }
                 for exp in &meta.experts {
                     if exp.offset + exp.nbytes > slab.size() {
-                        return Err(format!("Expert in {name} is outside MTP weights"));
+                        return Err(format!("Expert in {name} is outside MTP weights").into());
                     }
                     let prefix = if exp.csr.packed24 {
                         csr_index::append(&mut expert_aux, mtp_mmap, exp, meta.shape[1])?
@@ -471,81 +618,69 @@ impl GpuRunner {
         }
 
         let em_bytes = ((expert_metas.len() * std::mem::size_of::<ExpertGpuMeta>()) as u64 + 3) & !3;
-        let expert_metas_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("expert_metas"),
-            size: em_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&expert_metas_buf, 0, bytemuck::cast_slice(&expert_metas));
-        let expert_aux_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("expert signs and CSR row index"),
-            size: (expert_aux.len() * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&expert_aux_buf, 0, bytemuck::cast_slice(&expert_aux));
+        let expert_metas_buf = create_upload_target(&device, "expert_metas", em_bytes)?;
+        // Reuse staging rather than asking the driver for a temporary buffer
+        // after the resident weights have consumed nearly all the budget.
+        upload.upload(&device, &queue, &expert_metas_buf, 0, bytemuck::cast_slice(&expert_metas))
+            .map_err(|e| format!("Cannot upload expert metadata: {e}"))?;
+        let csr_bytes = (expert_aux.len() * 4) as u64;
+        upload.log_vram(&device, &format!("before CSR allocation ({:.1} MiB)", csr_bytes as f64 / 1048576.0));
+        let expert_aux_buf = create_upload_target(&device, "expert signs and CSR row index", csr_bytes);
+        upload.log_vram(&device, if expert_aux_buf.is_ok() { "after CSR allocation" } else { "CSR allocation failed" });
+        let expert_aux_buf = expert_aux_buf?;
+        upload.upload(&device, &queue, &expert_aux_buf, 0, bytemuck::cast_slice(&expert_aux))?;
+        drop(expert_aux);
+        device.poll(wgpu::Maintain::Wait);
+        upload.log_vram(&device, "after CSR upload");
+        drop(upload);
 
-        // 3) Allocate working state, attention KV (20–22 MiB) and packed DeltaNet state.
-        let state_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("state_buf"),
-            size: STATE_TOTAL_F32 * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let kv_layers: u64 = if mtp_loaded.is_some() { 11 } else { 10 };
-        let mut kv_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        if kv_host {
-            // Vulkan wgpu-hal uses HOST_ACCESS | DOWNLOAD for a mappable
-            // buffer and prefers a non-device-local heap. Never map it during
-            // inference: the shaders read and write it in place over PCIe.
-            kv_usage |= wgpu::BufferUsages::MAP_READ;
-            eprintln!("[GPU] Host-visible KV: {} MiB (DeltaNet stays device-local)", kv_layers * 2);
-        }
-        let kv_cache_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kv_cache"),
-            size: kv_layers * u64::from(KV_LAYER_FLOATS) * 4, // 20-22 MiB
-            usage: kv_usage,
-            mapped_at_creation: false,
-        });
+        // 3) Allocate working state, attention KV and packed DeltaNet state.
+        use wgpu::BufferUsages as Usage;
+        let rw = Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC;
+        let state_lanes = if qsa_ram_budget.is_some() { QSA_PREFILL_BATCH } else { MAX_BATCH };
+        // Wide prefill reuses the head's scratch space; only narrow batches run the head.
+        let state_words = STATE_TOTAL_F32.max(state_lanes as u64 * u64::from(BATCH_STRIDE));
+        let state_buf = create_buffer(&device, "state_buf", state_words * 4,
+            Usage::STORAGE | Usage::COPY_DST | if bench_mtp { Usage::COPY_SRC } else { Usage::empty() })?;
+        let paged_layout = (qsa_ram_budget.is_none() && max_seq > DEFAULT_MAX_SEQ)
+            .then(|| paged_kv::Layout::new(max_seq, mtp_loaded.is_some()));
+        let paged_kv = paged_layout.map(|layout| paged_kv::PagedKv::new(&device, layout)).transpose()?;
+        let kv_cache_buf = if qsa_ram_budget.is_some() {
+            qsa::Qsa::new_rows(&device)?
+        } else if let Some(kv) = &paged_kv {
+            kv.gpu.clone()
+        } else {
+            let kv_layers = if mtp_loaded.is_some() { 11 } else { 10 };
+            let mut usage = Usage::STORAGE | Usage::COPY_DST;
+            if kv_host {
+                // Vulkan prefers a non-device-local heap for a mappable buffer.
+                // Never map the legacy KV: the shaders access it in place.
+                usage |= Usage::MAP_READ;
+                eprintln!("[GPU] Host-visible KV: {} MiB (DeltaNet stays device-local)", kv_layers * 2);
+            }
+            create_buffer(&device, "kv_cache", kv_layers * u64::from(KV_LAYER_FLOATS) * 4, usage)?
+        };
         // linear_state: conv [30*3*8192] + ple_conv [9*8192] + ssm [30*32*128*128]
         let linear_total_f32: u64 = (30 * 3 * 8192) + (9 * 8192) + (30 * 32 * 128 * 128);
-        let linear_state_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("linear_state"),
-            size: linear_total_f32 * 2, // ~33.0 MB (f16)
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let linear_state_snap_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("linear_state_snap"),
-            size: linear_state_buf.size() * (MAX_BATCH - 1) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let top8_idx_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("top8_idx"),
-            size: (ROUTE_WORDS * if trace_routing { TARGET_LAYERS } else { 1 } * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | if trace_routing { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() },
-            mapped_at_creation: false,
-        });
-        let argmax_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("argmax_out"),
-            size: 16, // 4 * 4 bytes
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback_u32"),
-            size: 16,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let linear_state_buf = create_buffer(&device, "linear_state", linear_total_f32 * 2, rw)?;
+        let linear_state_snap_buf = create_buffer(&device, "linear_state_snap", linear_state_buf.size() * (MAX_BATCH - 1) as u64, rw)?;
+        let route_words = if trace_routing { ROUTE_WORDS * TARGET_LAYERS } else { routing::TOP_K * state_lanes };
+        let top8_idx_buf = create_buffer(&device, "top8_idx", (route_words * 4) as u64,
+            Usage::STORAGE | if trace_routing { Usage::COPY_SRC } else { Usage::empty() })?;
+        let argmax_buf = create_buffer(&device, "argmax_out", 16, Usage::STORAGE | Usage::COPY_SRC
+            | if bench_mtp { Usage::COPY_DST } else { Usage::empty() })?;
+        let readback_buf = create_buffer(&device, "readback_u32", 16, Usage::MAP_READ | Usage::COPY_DST)?;
 
         // 4) Build static command list + ops_data
         let mut ops_data: Vec<u8> = Vec::new();
         let mut commands: Vec<OpCmd> = Vec::new();
         let mut fa_qk_slots = Vec::new();
         let mut fa_gqa_slots = Vec::new();
+        let kv_layer_base = |layer| match paged_layout {
+            _ if qsa_ram_budget.is_some() => 0,
+            Some(_) => paged_kv::Layout::layer_words(layer as usize),
+            None => layer * KV_LAYER_FLOATS,
+        };
 
         let push_op = |ops_data: &mut Vec<u8>, bytes: &[u8]| -> u32 {
             let slot = (ops_data.len() as u64 / OPS_STRIDE) as u32;
@@ -560,14 +695,29 @@ impl GpuRunner {
             let experts = &expert_metas[start..start + 256];
             let slab = experts[0].slab_idx;
             let is_high = op.is_high == 1;
+            let tile_k = if down { is_high && op.k_cols == 512 } else { op.k_cols == 2048 };
             let direct = (e8_direct && experts.iter().all(|em| em.slab_idx == slab)).then_some(MoeDirect {
                 slab: slab as usize,
                 is_high,
-                tile_down: down && is_high && op.k_cols == 512 && op.m_rows % E8_DOWN_TILE_ROWS == 0,
+                tile_rows: tile_k && op.m_rows != 0 && op.m_rows % E8_TILE_ROWS == 0,
             });
+            let fused = down && fuse_down_fwht && op.k_cols == 512;
+            if fused {
+                let args = [OFF_MOE_GU, op.x_off, op.x_rot_off, op.signs_off, op.k_cols];
+                let slot = push_op(ops_data, bytemuck::cast_slice(&args));
+                commands.push(OpCmd::SwigluFwhtDown { slot });
+            } else if down {
+                let slot = push_op(ops_data, bytemuck::bytes_of(&LayerOp {
+                    p0: OFF_MOE_GU, p1: op.x_off, p2: op.k_cols, p3: 2 * op.k_cols,
+                    p4: 0, p5: 0, p6: 0, p7: 0,
+                }));
+                commands.push(OpCmd::Swiglu8 { slot });
+            }
             let slot = push_op(ops_data, bytemuck::bytes_of(&op));
             let m = op.m_rows;
-            commands.push(OpCmd::Fwht { slot, count: if down { 8 } else { 1 } });
+            if !fused {
+                commands.push(OpCmd::Fwht { slot, count: if down { 8 } else { 1 } });
+            }
             commands.push(if down {
                 OpCmd::MoeDown8 { slot, m, direct }
             } else {
@@ -593,6 +743,11 @@ impl GpuRunner {
             Err(format!("Missing {name}"))
         };
 
+        let is_packed_q8 = |slab_idx, offset| {
+            if slab_idx == mtp_slab_idx { mtp_packed_q8.contains(&offset) }
+            else { model.packed_q8.contains(&offset) }
+        };
+        let aligned_q8 = |offset: u32| offset % q8_pack::TILE_ROWS as u32 == 0;
         let emit_matvec_ex = |name: &str, x_off: u32, y_off: u32, do_silu: bool, ops_data: &mut Vec<u8>, commands: &mut Vec<OpCmd>| -> Result<(), String> {
             let (meta, q8_loc) = resolve_meta(name)?;
             let m = meta.shape[0] as u32;
@@ -610,8 +765,8 @@ impl GpuRunner {
                     aux_off: 0,
                 };
                 let slot = push_op(ops_data, bytemuck::bytes_of(&op));
-                let tiled = !do_silu && m >= 1024 && (m | x_off | y_off) % 4 == 0 && k % 256 == 0;
-                let layout = if slab_idx < mtp_slab_idx && model.packed_q8.contains(&meta.offset) {
+                let tiled = !do_silu && q8_pack::standalone_compatible(meta.shape[0], meta.shape[1]) && aligned_q8(x_off | y_off);
+                let layout = if is_packed_q8(slab_idx, meta.offset) {
                     if !tiled { return Err(format!("Cannot use packed Q8 matvec for {name}")); }
                     Q8Layout::Packed
                 } else if tiled { Q8Layout::Tiled } else { Q8Layout::RowMajor };
@@ -637,15 +792,39 @@ impl GpuRunner {
         let emit_matvec = |name: &str, x_off: u32, y_off: u32, ops_data: &mut Vec<u8>, commands: &mut Vec<OpCmd>| -> Result<(), String> {
             emit_matvec_ex(name, x_off, y_off, false, ops_data, commands)
         };
+        let mut qsa_norms = Vec::new();
+        let mut emit_index = |prefix: &str, ops: &mut Vec<u8>, cmds: &mut Vec<OpCmd>| -> Result<(), String> {
+            let proj = format!("{prefix}.indexer.index_qk_proj.weight");
+            let (meta, _) = resolve_meta(&proj)?;
+            if meta.quant != "Q8_0" || meta.shape != [640, 2048] {
+                return Err(format!("Expected Q8_0 [640,2048] at {proj}"));
+            }
+            emit_matvec(&proj, OFF_MIXED_X, qsa::PROJECTION, ops, cmds)?;
+            if let Some(OpCmd::Q8Matvec { layout, .. }) = cmds.last_mut() {
+                // The 640-row projection satisfies the tiled layout. No repack
+                // of the resident blob; existing flags still control the dispatch.
+                *layout = Q8Layout::Tiled;
+            }
+            let norm = |kind| {
+                let name = format!("{prefix}.indexer.{kind}_layernorm.weight");
+                let (meta, _) = resolve_meta(&name)?;
+                if meta.quant != "FP16" || meta.shape != [128] { return Err(format!("Expected FP16 [128] at {name}")); }
+                fp_map.get(&name).copied().ok_or_else(|| format!("Missing FP16 norm {name}"))
+            };
+            qsa_norms.push([norm("q")?, norm("k")?]);
+            Ok(())
+        };
 
         // Single-slab groups always occupy slots 0..MAX_SLABS. A merged
         // projection that crosses slabs gets a group of just its own weights.
         let mut q8_slab_groups: Vec<[u32; 4]> = (0..MAX_SLABS as u32).map(|slab| [slab; 4]).collect();
-        let mut emit_multi = |specs: &[(&str, u32)], x_off: u32, ops_data: &mut Vec<u8>, commands: &mut Vec<OpCmd>| -> Result<(), String> {
+        let mut emit_multi = |prefix: &str, projs: &[&str], outputs: &[u32], x_off: u32,
+            ops_data: &mut Vec<u8>, commands: &mut Vec<OpCmd>| -> Result<(), String> {
+            assert_eq!(projs.len(), outputs.len());
             let mut mop = MultiMatvecOp {
                 x_off,
                 k_cols: 0,
-                n_targets: specs.len() as u32,
+                n_targets: projs.len() as u32,
                 total_rows: 0,
                 slabs: [0; 4],
                 scales: [0; 4],
@@ -656,12 +835,13 @@ impl GpuRunner {
             };
             let mut slabs = [0; 4];
             let mut packed = 0;
-            for (idx, &(name, y_off)) in specs.iter().enumerate() {
-                let (meta, q8_loc) = resolve_meta(name)?;
+            for (idx, (&proj, &y_off)) in projs.iter().zip(outputs).enumerate() {
+                let name = format!("{prefix}.{proj}.weight");
+                let (meta, q8_loc) = resolve_meta(&name)?;
                 let m = meta.shape[0] as u32;
                 let k = meta.shape[1] as u32;
                 let (slab_idx, loff) = q8_loc.ok_or_else(|| format!("{name} not in VRAM"))?;
-                packed += usize::from(slab_idx < mtp_slab_idx && model.packed_q8.contains(&meta.offset));
+                packed += usize::from(is_packed_q8(slab_idx, meta.offset));
                 if idx == 0 { slabs.fill(slab_idx); }
                 else if mop.k_cols != k { return Err(format!("Projection width mismatch for {name}")); }
                 slabs[idx] = slab_idx;
@@ -682,11 +862,11 @@ impl GpuRunner {
                 }
             };
             let total_rows = mop.total_rows;
-            let tiled = slab_group < MAX_SLABS && mop.k_cols == 2048
-                && x_off % 4 == 0 && mop.m_rows.iter().chain(&mop.y_offs).all(|x| x % 4 == 0);
+            let tiled = slab_group < MAX_SLABS && mop.k_cols == q8_pack::MERGED_COLS
+                && aligned_q8(x_off) && mop.m_rows.iter().chain(&mop.y_offs).all(|&x| aligned_q8(x));
             let layout = if packed > 0 {
-                if !tiled || packed != specs.len() {
-                    return Err(format!("Incompatible packed Q8 projection at {}", specs[0].0));
+                if !tiled || packed != projs.len() {
+                    return Err(format!("Incompatible packed Q8 projection at {prefix}.{}", projs[0]));
                 }
                 Q8Layout::Packed
             } else if tiled { Q8Layout::Tiled } else { Q8Layout::RowMajor };
@@ -755,12 +935,7 @@ impl GpuRunner {
             if is_linear {
                 let p = format!("model.language_model.layers.{l}.linear_attn");
                 emit_multi(
-                    &[
-                        (&format!("{p}.in_proj_qkv.weight"), OFF_QKV_RAW),
-                        (&format!("{p}.in_proj_z.weight"), OFF_Z),
-                        (&format!("{p}.in_proj_b.weight"), OFF_B),
-                        (&format!("{p}.in_proj_a.weight"), OFF_A),
-                    ],
+                    &p, &DN_INPUTS, &[OFF_QKV_RAW, OFF_Z, OFF_B, OFF_A],
                     OFF_MIXED_X,
                     &mut ops_data,
                     &mut commands,
@@ -791,24 +966,21 @@ impl GpuRunner {
             } else {
                 let p = format!("model.language_model.layers.{l}.self_attn");
                 emit_multi(
-                    &[
-                        (&format!("{p}.q_proj.weight"), OFF_QKV_ACT),
-                        (&format!("{p}.k_proj.weight"), OFF_K_RAW),
-                        (&format!("{p}.v_proj.weight"), OFF_V_RAW),
-                    ],
+                    &p, &ATTN_INPUTS, &[OFF_QKV_ACT, OFF_K_RAW, OFF_V_RAW],
                     OFF_MIXED_X,
                     &mut ops_data,
                     &mut commands,
                 )?;
+                if qsa_ram_budget.is_some() { emit_index(&p, &mut ops_data, &mut commands)?; }
 
-                let kv_layer_base = full_idx * KV_LAYER_FLOATS;
+                let kv_base = kv_layer_base(full_idx);
                 let qk_op = LayerOp {
                     p0: OFF_QKV_ACT,
                     p1: OFF_K_RAW,
                     p2: OFF_V_RAW,
                     p3: fp_map[&format!("{p}.q_norm.weight")],
                     p4: fp_map[&format!("{p}.k_norm.weight")],
-                    p5: kv_layer_base,
+                    p5: kv_base,
                     p6: 0, // pos (updated per token)
                     p7: OFF_Q_ROT,
                 };
@@ -819,13 +991,13 @@ impl GpuRunner {
                 let gqa_op = LayerOp {
                     p0: OFF_Q_ROT,
                     p1: OFF_QKV_ACT,
-                    p2: kv_layer_base,
+                    p2: kv_base,
                     p3: 1, // seq_len (updated per token)
                     p4: OFF_ATTN_CORE,
                     p5: 0, p6: 0, p7: 0,
                 };
                 let s_gqa = push_op(&mut ops_data, bytemuck::bytes_of(&gqa_op));
-                fa_gqa_slots.push((s_gqa, gqa_op));
+                if qsa_ram_budget.is_none() { fa_gqa_slots.push((s_gqa, gqa_op)); }
                 commands.push(OpCmd::FullAttnGqa { slot: s_gqa });
 
                 emit_matvec(&format!("{p}.o_proj.weight"), OFF_ATTN_CORE, OFF_ATTN_OUT, &mut ops_data, &mut commands)?;
@@ -836,10 +1008,7 @@ impl GpuRunner {
             emit_hc(&format!("model.language_model.layers.{l}.mlp_hyper_connection"), true, Some((OFF_ATTN_OUT, OFF_INJ)), &mut ops_data, &mut commands)?;
             let pm = format!("model.language_model.layers.{l}.mlp");
             emit_multi(
-                &[
-                    (&format!("{pm}.shared_expert.gate_proj.weight"), OFF_SH_GATE),
-                    (&format!("{pm}.shared_expert.up_proj.weight"), OFF_SH_UP),
-                ],
+                &format!("{pm}.shared_expert"), &SHARED_INPUTS, &[OFF_SH_GATE, OFF_SH_UP],
                 OFF_MIXED_X,
                 &mut ops_data,
                 &mut commands,
@@ -880,11 +1049,6 @@ impl GpuRunner {
                 top8_w_off: OFF_TOP8_W,
                 sub_gain_low: 0.60,
             }, false, &mut ops_data, &mut commands);
-
-            let s_sw8 = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
-                p0: OFF_MOE_GU, p1: OFF_MOE_ACT, p2: 512, p3: 1024, p4: 0, p5: 0, p6: 0, p7: 0,
-            }));
-            commands.push(OpCmd::Swiglu8 { slot: s_sw8 });
 
             emit_moe(MoeOp {
                 tensor_base: ((l * 2 + 1) * 256) as u32,
@@ -937,6 +1101,9 @@ impl GpuRunner {
             if fh_meta.shape != [2048, 2048] {
                 return Err("MTP fc_hidden must be 2048x2048".into());
             }
+            if is_packed_q8(slab_idx, fh_meta.offset) {
+                return Err("MTP fc_hidden requires row-major Q8".into());
+            }
             let s_hidden = push_op(&mut ops_data, bytemuck::bytes_of(&MatvecOp {
                 slab_idx, scales_off: fh_off, quants_off: fh_off + fh_meta.scales_nbytes as u32,
                 m_rows: 2048, k_cols: 2048, x_off: OFF_HC_NORMED, y_off: OFF_HYPER,
@@ -946,8 +1113,9 @@ impl GpuRunner {
 
             emit_hc("mtp.layers.0.attn_hyper_connection", true, None, &mut ops_data, &mut mtp_cmds)?;
             let p = "mtp.layers.0.self_attn";
+            if qsa_ram_budget.is_some() { emit_index(p, &mut ops_data, &mut mtp_cmds)?; }
             let mut kv_cmds = mtp_cmds.clone();
-            let mtp_kv_base = 10 * KV_LAYER_FLOATS;
+            let mtp_kv_base = kv_layer_base(paged_kv::TARGET_LAYERS as u32);
             let mqk_op = LayerOp {
                 p0: OFF_QKV_ACT, p1: OFF_K_RAW, p2: OFF_V_RAW,
                 p3: fp_map[&format!("{p}.q_norm.weight")],
@@ -957,10 +1125,7 @@ impl GpuRunner {
             let kv_op = LayerOp { p0: u32::MAX, ..mqk_op };
             let s_kv = push_op(&mut ops_data, bytemuck::bytes_of(&kv_op));
             emit_multi(
-                &[
-                    (&format!("{p}.k_proj.weight"), OFF_K_RAW),
-                    (&format!("{p}.v_proj.weight"), OFF_V_RAW),
-                ],
+                p, &ATTN_INPUTS[1..], &[OFF_K_RAW, OFF_V_RAW],
                 OFF_MIXED_X,
                 &mut ops_data,
                 &mut kv_cmds,
@@ -968,19 +1133,14 @@ impl GpuRunner {
             kv_cmds.push(OpCmd::FullAttnQkRope { slot: s_kv, kv_only: true });
 
             emit_multi(
-                &[
-                    (&format!("{p}.q_proj.weight"), OFF_QKV_ACT),
-                    (&format!("{p}.k_proj.weight"), OFF_K_RAW),
-                    (&format!("{p}.v_proj.weight"), OFF_V_RAW),
-                ],
+                p, &ATTN_INPUTS, &[OFF_QKV_ACT, OFF_K_RAW, OFF_V_RAW],
                 OFF_MIXED_X,
                 &mut ops_data,
                 &mut mtp_cmds,
             )?;
             let s_mqk = push_op(&mut ops_data, bytemuck::bytes_of(&mqk_op));
             mtp_cmds.push(OpCmd::FullAttnQkRope { slot: s_mqk, kv_only: false });
-            // QSA selects all causal tokens below the checkpoint's 2048-token
-            // budget; MAX_SEQ=512 is therefore exactly dense GQA here.
+            // QSA uses this marker to insert sparse GQA instead of dense attention.
             let mgqa_op = LayerOp {
                 p0: OFF_Q_ROT, p1: OFF_QKV_ACT, p2: mtp_kv_base, p3: 1, p4: OFF_ATTN_CORE,
                 p5: 0, p6: 0, p7: 0,
@@ -992,10 +1152,7 @@ impl GpuRunner {
             emit_hc("mtp.layers.0.mlp_hyper_connection", true, Some((OFF_ATTN_OUT, OFF_INJ)), &mut ops_data, &mut mtp_cmds)?;
             let pm = "mtp.layers.0.mlp";
             emit_multi(
-                &[
-                    (&format!("{pm}.shared_expert.gate_proj.weight"), OFF_SH_GATE),
-                    (&format!("{pm}.shared_expert.up_proj.weight"), OFF_SH_UP),
-                ],
+                &format!("{pm}.shared_expert"), &SHARED_INPUTS, &[OFF_SH_GATE, OFF_SH_UP],
                 OFF_MIXED_X,
                 &mut ops_data,
                 &mut mtp_cmds,
@@ -1027,10 +1184,6 @@ impl GpuRunner {
                 x_off: OFF_MIXED_X, x_rot_off: OFF_X_ROT, y_off: OFF_MOE_GU, sh_out_off: OFF_SH_OUT,
                 top8_idx_off: 0, top8_w_off: OFF_TOP8_W, sub_gain_low: 0.60,
             }, false, &mut ops_data, &mut mtp_cmds);
-            let s_sw8 = push_op(&mut ops_data, bytemuck::bytes_of(&LayerOp {
-                p0: OFF_MOE_GU, p1: OFF_MOE_ACT, p2: 512, p3: 1024, p4: 0, p5: 0, p6: 0, p7: 0,
-            }));
-            mtp_cmds.push(OpCmd::Swiglu8 { slot: s_sw8 });
             emit_moe(MoeOp {
                 tensor_base: mtp_expert_base + 256,
                 m_rows: 2048, k_cols: 512,
@@ -1048,32 +1201,37 @@ impl GpuRunner {
             // full head on the first draft and all target verification lanes.
             let (head_meta, head_loc) = resolve_meta("lm_head.weight")?;
             let (slab, head_off) = head_loc.ok_or("MTP shortlist requires Q8_0 lm_head")?;
-            let k = head_meta.shape[1] as u32;
-            let mut shortlist_head = Vec::with_capacity(2 + STOP_TOKENS.len());
-            let mut row = 0u32;
-            let ranges = std::iter::once((0, MTP_SHORTLIST_ROWS)).chain(STOP_TOKENS.map(|id| (id, 1)));
-            for (start, rows) in ranges {
-                if start + rows > lm_m as usize { return Err("MTP shortlist exceeds vocabulary".into()); }
-                let m = rows as u32;
-                let start = start as u32;
-                let slot = push_op(&mut ops_data, bytemuck::bytes_of(&MatvecOp {
-                    slab_idx: slab,
-                    scales_off: head_off + start * (k / 32) * 2,
-                    quants_off: head_off + head_meta.scales_nbytes as u32 + start * k,
-                    m_rows: m, k_cols: k, x_off: OFF_MIXED_X, y_off: OFF_LOGITS + row, aux_off: 0,
-                }));
-                let tiled = m == MTP_SHORTLIST_ROWS as u32 && k % 256 == 0;
-                let layout = if tiled { Q8Layout::Tiled } else { Q8Layout::RowMajor };
-                shortlist_head.push(OpCmd::Q8Matvec { slot, m, slab, layout });
-                row += m;
+            if is_packed_q8(slab, head_meta.offset) {
+                return Err("MTP shortlist requires row-major Q8 lm_head".into());
             }
-            let slot = push_op(&mut ops_data, bytemuck::bytes_of(&MatvecOp {
-                slab_idx: 0, scales_off: 0, quants_off: 0, m_rows: row,
-                k_cols: 0, x_off: OFF_LOGITS, y_off: 0, aux_off: 0,
-            }));
-            shortlist_head.push(OpCmd::Argmax { slot });
+            let k = head_meta.shape[1] as u32;
+            let mut build_shortlist = |ranges: &[(usize, usize)]| -> Result<Vec<OpCmd>, String> {
+                let mut head = Vec::with_capacity(ranges.len() + STOP_TOKENS.len() + 1);
+                let mut row = 0u32;
+                for (start, rows) in ranges.iter().copied().chain(STOP_TOKENS.map(|id| (id, 1))) {
+                    if start + rows > lm_m as usize { return Err("MTP shortlist exceeds vocabulary".into()); }
+                    let (start, m) = (start as u32, rows as u32);
+                    let slot = push_op(&mut ops_data, bytemuck::bytes_of(&MatvecOp {
+                        slab_idx: slab,
+                        scales_off: head_off + start * (k / 32) * 2,
+                        quants_off: head_off + head_meta.scales_nbytes as u32 + start * k,
+                        m_rows: m, k_cols: k, x_off: OFF_MIXED_X, y_off: OFF_LOGITS + row, aux_off: 0,
+                    }));
+                    let layout = if m % 4 == 0 && row % 4 == 0 && k % 256 == 0 { Q8Layout::Tiled } else { Q8Layout::RowMajor };
+                    head.push(OpCmd::Q8Matvec { slot, m, slab, layout });
+                    row += m;
+                }
+                let slot = push_op(&mut ops_data, bytemuck::bytes_of(&MatvecOp {
+                    slab_idx: 0, scales_off: 0, quants_off: 0, m_rows: row,
+                    k_cols: 0, x_off: OFF_LOGITS, y_off: 0, aux_off: 0,
+                }));
+                head.push(OpCmd::Argmax { slot });
+                Ok(head)
+            };
+            let shortlist_head = build_shortlist(&DEFAULT_HEAD_RANGES)?;
+            let cyrillic_head = bench_mtp.then(|| build_shortlist(&CYRILLIC_HEAD_RANGES)).transpose()?;
             Some(MtpData {
-                commands: mtp_cmds, head_start: mtp_head_start, shortlist_head, kv_commands: kv_cmds,
+                commands: mtp_cmds, head_start: mtp_head_start, shortlist_head, cyrillic_head, kv_commands: kv_cmds,
                 pre_fc_slot: (s_pre, pre_fc), fa_qk_slot: (s_mqk, mqk_op),
                 kv_slot: (s_kv, kv_op), fa_gqa_slot: (s_mgqa, mgqa_op), next_pos: 0,
             })
@@ -1081,11 +1239,14 @@ impl GpuRunner {
             None
         };
 
-        let ops_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ops_buf"),
-            contents: &ops_data,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let ops_buf = initialized_buffer(&device, "ops_buf", &ops_data, Usage::UNIFORM | Usage::COPY_DST)?;
+        let qsa = qsa_ram_budget.map(|budget| {
+            log_current_vram(&device, "before QSA buffers");
+            let result = qsa::Qsa::new(&device, &state_buf, &fp_weights_buf, &ops_buf,
+                kv_cache_buf.clone(), max_seq, budget, qsa_norms);
+            log_current_vram(&device, if result.is_ok() { "after QSA buffers" } else { "QSA buffers failed" });
+            result
+        }).transpose()?;
 
         // 5) Create pipelines & explicit BindGroupLayouts with dynamic uniform offset
         let bgl_q8_0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1257,6 +1418,36 @@ impl GpuRunner {
         let mk = |layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, entry: &str| {
             mk_with(layout, module, entry, Default::default())
         };
+        let swiglu_fwht = fuse_down_fwht.then(|| {
+            let entry = |binding, ty, dynamic| wgpu::BindGroupLayoutEntry {
+                binding, visibility: wgpu::ShaderStages::COMPUTE, count: None,
+                ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: dynamic,
+                    min_binding_size: if dynamic { NonZeroU64::new(OPS_STRIDE) } else { None } },
+            };
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("SwiGLU + down FWHT"),
+                entries: &[
+                    entry(0, wgpu::BufferBindingType::Storage { read_only: false }, false),
+                    entry(1, wgpu::BufferBindingType::Storage { read_only: true }, false),
+                    entry(2, wgpu::BufferBindingType::Uniform, true),
+                ],
+            });
+            let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("SwiGLU + down FWHT"), layout: &bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: state_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: expert_aux_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ops_buf, offset: 0, size: NonZeroU64::new(OPS_STRIDE) }) },
+                ],
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("SwiGLU + down FWHT"), bind_group_layouts: &[&bgl], push_constant_ranges: &[],
+            });
+            let module = device.create_shader_module(wgpu::include_wgsl!("shaders/gpu_swiglu_fwht.wgsl"));
+            let pipeline = mk(&layout, &module, "swiglu_fwht_down");
+            eprintln!("[GpuRunner] Fused SwiGLU + down FWHT enabled");
+            (pipeline, bindings)
+        });
         let direct_slab = HashMap::from([("Q8_DIRECT_SLAB".to_owned(), 1.0)]);
         let mk_direct = |entry: &str| mk_with(&pl_q8, &m_q8, entry, wgpu::PipelineCompilationOptions {
             constants: &direct_slab,
@@ -1279,34 +1470,50 @@ impl GpuRunner {
             commands.len(),
             fp_bytes as f64 / (1024.0 * 1024.0),
         );
+        if e8_gate_up_tile {
+            let counts = |cmds: &[OpCmd]| {
+                let mut counts = [0; 3]; // tile4 HIGH, tile4 MED, scalar fallback
+                for cmd in cmds {
+                    if let OpCmd::MoeGateUp8 { direct, .. } = cmd {
+                        let idx = match direct {
+                            Some(d) if d.tile_rows => usize::from(!d.is_high),
+                            _ => 2,
+                        };
+                        counts[idx] += 1;
+                    }
+                }
+                counts
+            };
+            let [high, med, fallback] = counts(&commands);
+            let mtp_counts = mtp.as_ref().map(|m| counts(&m.commands)).unwrap_or_default();
+            eprintln!("[GpuRunner] E8 gate/up tile4 HIGH/MED/fallback: target {high}/{med}/{fallback}, MTP {}/{}/{}",
+                mtp_counts[0], mtp_counts[1], mtp_counts[2]);
+        }
 
         let p_q8 = mk_direct("q8_matvec_state");
         let p_q8_1row = mk_direct("q8_matvec_1row");
         let p_q8_multi = mk(&pl_q8, &m_q8, "q8_matvec_multi");
         let p_q8_multi_direct = mk_direct("q8_matvec_multi");
-        let q8_tiled = std::env::var("QWEN4_Q8_TILED");
-        let mk_tiled = |entry, merged: bool| {
-            std::array::from_fn(|i| mk_with(&pl_q8, &m_q8, entry, wgpu::PipelineCompilationOptions {
+        let q8_tiled = std::env::var("QWEN4_Q8_TILED").unwrap_or_else(|_| "all".into());
+        let mk_q8_tile = |entry, merged: bool, batch: usize| {
+            mk_with(&pl_q8, &m_q8, entry, wgpu::PipelineCompilationOptions {
                 constants: &HashMap::from([
                     ("Q8_DIRECT_SLAB".to_owned(), 1.0),
-                    ("Q8_BATCH".to_owned(), (i + 1) as f64),
+                    ("Q8_BATCH".to_owned(), batch as f64),
                     ("Q8_MERGED".to_owned(), f64::from(u8::from(merged))),
                 ]),
                 ..Default::default()
-            }))
+            })
         };
-        let p_q8_multi_tiled = matches!(q8_tiled.as_deref(), Ok("1" | "all")).then(|| mk_tiled("q8_matvec_tiled", true));
-        let p_q8_matvec_tiled = (q8_tiled.as_deref() == Ok("all")).then(|| mk_tiled("q8_matvec_tiled", false));
-        let p_q8_packed = (!model.packed_q8.is_empty()).then(|| {
+        let mk_tiled = |entry, merged| std::array::from_fn(|i| mk_q8_tile(entry, merged, i + 1));
+        let p_q8_multi_tiled = matches!(q8_tiled.as_str(), "1" | "all").then(|| mk_tiled("q8_matvec_tiled", true));
+        let p_q8_matvec_tiled = (q8_tiled == "all").then(|| mk_tiled("q8_matvec_tiled", false));
+        let p_q8_packed = (!model.packed_q8.is_empty() || !mtp_packed_q8.is_empty()).then(|| {
             [mk_tiled("q8_matvec_packed", false), mk_tiled("q8_matvec_packed", true)]
         });
         let p_fp = mk(&pl_q8_aux, &m_q8, "fp_matvec_state");
         let p_argmax = mk(&pl_q8_aux, &m_q8, "argmax_state");
         let p_fwht = mk(&pl_e8, &m_e8, "fwht_batch");
-        let p_fwht_pair = e8_pair.then(|| mk_with(&pl_e8, &m_e8, "fwht_batch", wgpu::PipelineCompilationOptions {
-            constants: &HashMap::from([("E8_PAIR_ROUTES".to_owned(), 1.0)]),
-            ..Default::default()
-        }));
         let e8_shuffle = std::env::var("QWEN4_E8_SHUFFLE").as_deref() == Ok("1");
         let mk_moe = |direct: bool, quant_mode: u32| {
             let constants = HashMap::from([
@@ -1321,16 +1528,9 @@ impl GpuRunner {
             });
             MoePipelines {
                 gate_up: mk_e8("e8_moe_gate_up_8"),
+                gate_up_tiled: (e8_gate_up_tile && direct).then(|| mk_e8("e8_moe_gate_up_tile4")),
                 down: mk_e8("e8_moe_down_8"),
                 down_tiled: (e8_down_tile && direct && quant_mode == 1).then(|| mk_e8("e8_moe_down_high_tile4")),
-                pair: (e8_pair && direct).then(|| std::array::from_fn(|i| {
-                    let mut constants = constants.clone();
-                    constants.insert("E8_PAIR_DOWN".to_owned(), i as f64);
-                    mk_with(&pl_e8, &m_e8, "e8_moe_pair_8", wgpu::PipelineCompilationOptions {
-                        constants: &constants,
-                        ..Default::default()
-                    })
-                })),
             }
         };
         let p_moe = mk_moe(false, 0);
@@ -1343,8 +1543,19 @@ impl GpuRunner {
         let p_ple = mk(&pl_layers, &m_ly, "ple_layer_1_combine");
         let p_dn_conv = mk(&pl_layers, &m_ly, "deltanet_conv1d");
         let p_dn_ssm = mk(&pl_layers, &m_ly, "deltanet_ssm");
-        let p_fa_qk = mk(&pl_layers, &m_ly, "full_attn_qk_rope");
-        let p_fa_gqa = mk(&pl_layers, &m_ly, "full_attn_gqa");
+        let p_dn_ssm_retain = dn_ssm::pipeline_if_enabled(&device, &pl_layers);
+        let (p_fa_qk, p_fa_gqa) = if let Some(layout) = paged_layout {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Dense paged Q8 KV"), source: wgpu::ShaderSource::Wgsl(paged_kv::SHADER.into()),
+            });
+            let constants = HashMap::from([("PAGE_WORDS".to_owned(), f64::from(layout.page_words()))]);
+            let make = |entry| mk_with(&pl_layers, &module, entry, wgpu::PipelineCompilationOptions {
+                constants: &constants, ..Default::default()
+            });
+            (make(paged_kv::QK_ENTRY), make(paged_kv::GQA_ENTRY))
+        } else {
+            (mk(&pl_layers, &m_ly, "full_attn_qk_rope"), mk(&pl_layers, &m_ly, "full_attn_gqa"))
+        };
         let p_router = mk(&pl_layers, &m_ly, "router_topk_8");
         let p_swiglu8 = mk(&pl_layers, &m_ly, "swiglu_batch");
         let p_sh_swiglu = mk(&pl_layers, &m_ly, "sh_swiglu");
@@ -1368,7 +1579,7 @@ impl GpuRunner {
             p_fp,
             p_argmax,
             p_fwht,
-            p_fwht_pair,
+            swiglu_fwht,
             p_moe,
             p_moe_direct,
             p_moe_reduce,
@@ -1379,6 +1590,7 @@ impl GpuRunner {
             p_ple,
             p_dn_conv,
             p_dn_ssm,
+            p_dn_ssm_retain,
             p_fa_qk,
             p_fa_gqa,
             p_router,
@@ -1388,9 +1600,12 @@ impl GpuRunner {
             p_mtp_pre_fc,
             p_mtp_hidden,
             state_buf,
-            kv_cache_buf,
+            max_seq,
+            paged_kv,
+            qsa,
             linear_state_buf,
             linear_state_snap_buf,
+            pending_linear_snap: None,
             ops_buf,
             argmax_buf,
             readback_buf,
@@ -1411,10 +1626,16 @@ impl GpuRunner {
             ple_prev_tokens: [248044; 2],
             ple_snaps: [[248044; 2]; MAX_BATCH - 1],
             mtp,
+            mtp_vram_fallback: false,
+            decode_timing: None,
         })
     }
 
     pub fn reset_state(&mut self) {
+        self.decode_timing = None;
+        self.pending_linear_snap = None;
+        if let Some(kv) = &mut self.paged_kv { kv.reset(); }
+        if let Some(qsa) = &mut self.qsa { qsa.reset(); }
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.clear_buffer(&self.linear_state_buf, 0, None);
         self.queue.submit(Some(enc.finish()));
@@ -1423,6 +1644,29 @@ impl GpuRunner {
             // KV caches only read the written prefix; stale entries are never visible.
             mtp.next_pos = 0;
         }
+    }
+
+    pub(crate) fn max_seq(&self) -> usize { self.max_seq }
+
+    pub(crate) fn admit_qsa(&mut self, end: usize, mtp: bool, allow_no_mtp: bool) -> Result<bool, String> {
+        self.qsa.as_mut().map_or(Ok(mtp), |qsa| qsa.admit(end, mtp, allow_no_mtp))
+    }
+
+    pub(crate) fn qsa_report(&self) -> Option<QsaReport> { self.qsa.as_ref().map(qsa::Qsa::report) }
+
+    // The caller supplies the *committed* target prefix, not the verified
+    // batch length. MTP's next_pos has already discarded speculative d2+.
+    pub(crate) fn checkpoint_paged_kv(&mut self, target_end: usize) -> Result<(), String> {
+        let mtp_end = self.mtp.as_ref().map_or(0, |mtp| mtp.next_pos);
+        if let Some(kv) = &mut self.paged_kv {
+            kv.checkpoint(&self.device, &self.queue, target_end, mtp_end)?;
+        }
+        if let Some(qsa) = &mut self.qsa { qsa.checkpoint(target_end, mtp_end)?; }
+        Ok(())
+    }
+
+    pub(crate) fn finish_paged_kv(&mut self) -> Result<Option<PagedKvReport>, String> {
+        self.paged_kv.as_mut().map(|kv| kv.finish(&self.device)).transpose()
     }
 
     fn embed_token(&self, token_id: usize) -> Vec<f32> {
@@ -1481,57 +1725,56 @@ impl GpuRunner {
         self.mtp.is_some()
     }
 
+    pub(crate) fn mtp_vram_fallback(&self) -> bool { self.mtp_vram_fallback }
+
     fn dispatch_experts(&self, cp: &mut wgpu::ComputePass, slot: u32, m: u32, bs: u32, direct: Option<MoeDirect>, down: bool) {
         let (pipes, slabs) = match (direct, &self.p_moe_direct) {
             (Some(d), Some(p)) => (&p[usize::from(d.is_high)], &self.bg_e8_direct_slabs[d.slab]),
             _ => (&self.p_moe, &self.bg_slabs_1),
         };
-        let tiled = pipes.down_tiled.as_ref().filter(|_| direct.is_some_and(|d| d.tile_down));
-        let pair = pipes.pair.as_ref().filter(|_| bs == 2);
-        let (pipeline, rows_per_group) = match (down, pair, tiled) {
-            (_, Some(p), _) => (&p[usize::from(down)], 1),
-            (true, _, Some(p)) => (p, E8_DOWN_TILE_ROWS),
-            (true, _, None) => (&pipes.down, 1),
-            (false, _, _) => (&pipes.gate_up, 1),
-        };
+        let (scalar, tiled) = if down { (&pipes.down, &pipes.down_tiled) } else { (&pipes.gate_up, &pipes.gate_up_tiled) };
+        let tiled = tiled.as_ref().filter(|_| direct.is_some_and(|d| d.tile_rows));
+        let (pipeline, rows_per_group) = tiled.map_or((scalar, 1), |p| (p, E8_TILE_ROWS));
         cp.set_pipeline(pipeline);
         cp.set_bind_group(0, &self.bg_e8_0, &[slot * OPS_STRIDE as u32]);
         cp.set_bind_group(1, slabs, &[]);
         cp.dispatch_workgroups(m / rows_per_group, 8, bs);
     }
 
-    fn encode_cmds(&self, cp: &mut wgpu::ComputePass, cmds: &[OpCmd], bs: u32) {
+    fn tiled_q8(&self, layout: Q8Layout, bs: u32, merged: bool) -> Option<&wgpu::ComputePipeline> {
+        let pipelines = match layout {
+            Q8Layout::Packed => &self.p_q8_packed.as_ref().unwrap()[usize::from(merged)],
+            Q8Layout::Tiled if merged => self.p_q8_multi_tiled.as_ref()?,
+            Q8Layout::Tiled => self.p_q8_matvec_tiled.as_ref()?,
+            Q8Layout::RowMajor => return None,
+        };
+        Some(&pipelines[(bs as usize).min(MAX_BATCH) - 1])
+    }
+
+    fn encode_cmds(&self, cp: &mut wgpu::ComputePass, cmds: &[OpCmd], bs: u32, dn_ssm: &wgpu::ComputePipeline) {
+        // Workgroups reuse their weights across up to four lanes with the same dot/reduction as decode.
+        let projection_tiles = bs.div_ceil(MAX_BATCH as u32);
         for &cmd in cmds {
             match cmd {
                 OpCmd::Q8Matvec { slot, m, slab, layout } => {
                     cp.set_bind_group(0, &self.bg_q8_0, &[slot * OPS_STRIDE as u32, 0]);
                     cp.set_bind_group(1, &self.bg_q8_slabs[slab as usize], &[]);
-                    let tile = match layout {
-                        Q8Layout::Packed => Some(&self.p_q8_packed.as_ref().unwrap()[0]),
-                        Q8Layout::Tiled => self.p_q8_matvec_tiled.as_ref(),
-                        Q8Layout::RowMajor => None,
-                    };
-                    if let Some(p) = tile {
-                        cp.set_pipeline(&p[bs as usize - 1]);
+                    if let Some(pipeline) = self.tiled_q8(layout, bs, false) {
+                        cp.set_pipeline(pipeline);
                         let n_wg = m.div_ceil(8);
-                        cp.dispatch_workgroups(n_wg.min(65535), n_wg.div_ceil(65535), 1);
+                        cp.dispatch_workgroups(n_wg.min(65535), n_wg.div_ceil(65535), projection_tiles);
                     } else if m <= 8192 {
                         cp.set_pipeline(&self.p_q8_1row);
-                        cp.dispatch_workgroups(m, 1, 1);
+                        cp.dispatch_workgroups(m, 1, projection_tiles);
                     } else {
                         cp.set_pipeline(&self.p_q8);
                         let n_wg = (m + 15) / 16;
-                        cp.dispatch_workgroups(n_wg.min(65535), (n_wg + 65534) / 65535, 1);
+                        cp.dispatch_workgroups(n_wg.min(65535), (n_wg + 65534) / 65535, projection_tiles);
                     }
                 }
                 OpCmd::Q8Multi { slot, total_rows, slab_group, layout } => {
-                    let tile = match layout {
-                        Q8Layout::Packed => Some(&self.p_q8_packed.as_ref().unwrap()[1]),
-                        Q8Layout::Tiled => self.p_q8_multi_tiled.as_ref(),
-                        Q8Layout::RowMajor => None,
-                    };
-                    let (pipeline, rows_per_group) = match tile {
-                        Some(p) => (&p[bs as usize - 1], 8),
+                    let (pipeline, rows_per_group) = match self.tiled_q8(layout, bs, true) {
+                        Some(tile) => (tile, 8),
                         _ if slab_group < MAX_SLABS => (&self.p_q8_multi_direct, 16),
                         _ => (&self.p_q8_multi, 16),
                     };
@@ -1541,12 +1784,12 @@ impl GpuRunner {
                     let n_wg = total_rows.div_ceil(rows_per_group);
                     let wx = n_wg.min(65535);
                     let wy = (n_wg + 65534) / 65535;
-                    cp.dispatch_workgroups(wx, wy, 1);
+                    cp.dispatch_workgroups(wx, wy, projection_tiles);
                 }
                 OpCmd::FpMatvec { slot, m } => {
                     cp.set_pipeline(&self.p_fp);
                     cp.set_bind_group(0, &self.bg_q8_0, &[slot * OPS_STRIDE as u32, 0]);
-                    cp.dispatch_workgroups(m, 1, 1);
+                    cp.dispatch_workgroups(m, 1, projection_tiles);
                 }
                 OpCmd::Argmax { slot } => {
                     cp.set_pipeline(&self.p_argmax);
@@ -1554,13 +1797,16 @@ impl GpuRunner {
                     cp.dispatch_workgroups(1, bs, 1);
                 }
                 OpCmd::Fwht { slot, count } => {
-                    // The gate FWHT is after the router and before either
-                    // projection. The down FWHT must not replace the map.
-                    let pair = self.p_fwht_pair.as_ref().filter(|_| bs == 2 && count == 1);
-                    cp.set_pipeline(pair.unwrap_or(&self.p_fwht));
+                    cp.set_pipeline(&self.p_fwht);
                     cp.set_bind_group(0, &self.bg_e8_0, &[slot * OPS_STRIDE as u32]);
                     cp.set_bind_group(1, &self.bg_slabs_1, &[]);
                     cp.dispatch_workgroups(count, bs, 1);
+                }
+                OpCmd::SwigluFwhtDown { slot } => {
+                    let (pipeline, bindings) = self.swiglu_fwht.as_ref().unwrap();
+                    cp.set_pipeline(pipeline);
+                    cp.set_bind_group(0, bindings, &[slot * OPS_STRIDE as u32]);
+                    cp.dispatch_workgroups(8, bs, 1);
                 }
                 OpCmd::MoeGateUp8 { slot, m, direct } => {
                     self.dispatch_experts(cp, slot, m, bs, direct, false);
@@ -1601,7 +1847,7 @@ impl GpuRunner {
                     cp.dispatch_workgroups(16, 1, 1);
                 }
                 OpCmd::DeltanetSsm { slot } => {
-                    cp.set_pipeline(&self.p_dn_ssm);
+                    cp.set_pipeline(dn_ssm);
                     cp.set_bind_group(0, &self.bg_layers_0, &[slot * OPS_STRIDE as u32]);
                     cp.dispatch_workgroups(32, 1, 1);
                 }
@@ -1654,12 +1900,31 @@ impl GpuRunner {
         self.queue.write_buffer(&self.ops_buf, u64::from(slot) * OPS_STRIDE, bytemuck::bytes_of(op));
     }
 
-    fn read_argmax(&self, count: usize) -> Vec<usize> {
+    pub(crate) fn start_decode_profile(&mut self, max_cycles: usize) -> Result<(), String> {
+        self.decode_timing = Some(DecodeTiming::new(&self.device, max_cycles)?);
+        Ok(())
+    }
+
+    pub(crate) fn finish_decode_profile(&mut self, wall_ms: f64) -> Result<Option<DecodeProfile>, String> {
+        self.decode_timing.take().map(|t| t.collect(&self.queue, wall_ms)).transpose()
+    }
+
+    pub(crate) fn wait_decode_tail(&mut self) {
+        // A terminal token can bypass the next target forward. Preserve the
+        // committed recurrent state even then, and include its copy in decode.
+        if let Some(lane) = self.pending_linear_snap.take() { self.submit_linear_restore(lane); }
+        self.device.poll(wgpu::Maintain::Wait);
+        if let Some(timing) = &mut self.decode_timing { timing.fence(Instant::now(), None); }
+    }
+
+    fn read_argmax(&mut self, count: usize) -> Vec<usize> {
         let slice = self.readback_buf.slice(..(count * 4) as u64);
         let (tx, rx) = std::sync::mpsc::channel();
+        let wait_start = self.decode_timing.as_ref().map(|_| Instant::now());
         slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
         self.device.poll(wgpu::Maintain::Wait);
         rx.recv().unwrap().unwrap();
+        if let Some(timing) = &mut self.decode_timing { timing.fence(Instant::now(), wait_start); }
         let tokens = {
             let data = slice.get_mapped_range();
             bytemuck::cast_slice::<u8, u32>(&data).iter().map(|&x| x as usize).collect()
@@ -1668,13 +1933,11 @@ impl GpuRunner {
         tokens
     }
 
-    /// MTP row t uses target hidden[t] and the embedding of token[t+1]. For
-    /// cache-only steps the lower scratch lanes are overwritten, but any source
-    /// lanes at or above tokens.len() remain available for the next draft.
-    fn run_mtp(&mut self, tokens: &[usize], pos: usize, src_lane: usize, pass: MtpPass) {
+    fn stage_mtp(&self, tokens: &[usize], pos: usize, src_lane: usize, pass: MtpPass) {
         let mtp = self.mtp.as_ref().expect("MTP weights are not loaded");
         let bs = tokens.len();
-        assert!(bs != 0 && src_lane + bs <= MAX_BATCH && pos + bs <= MAX_SEQ);
+        assert!(bs != 0 && src_lane + bs <= self.prefill_batch_limit() && pos + bs <= self.max_seq);
+        assert!(bs <= MAX_BATCH || (pass == MtpPass::Cache && bs % MAX_BATCH == 0));
         assert_eq!(pos, mtp.next_pos, "MTP KV prefix must be contiguous");
         let draft = pass != MtpPass::Cache;
         assert!(!draft || bs == 1);
@@ -1692,48 +1955,76 @@ impl GpuRunner {
         let (qk_slot, mut qk_op) = if draft { mtp.fa_qk_slot } else { mtp.kv_slot };
         qk_op.p6 = pos as u32;
         self.write_layer_op(qk_slot, &qk_op);
-        if draft {
+        if draft && self.qsa.is_none() {
             let (slot, mut op) = mtp.fa_gqa_slot;
             op.p3 = (pos + 1) as u32;
             self.write_layer_op(slot, &op);
         }
+    }
 
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut cp = enc.begin_compute_pass(&Default::default());
-            match pass {
-                MtpPass::Cache => self.encode_cmds(&mut cp, &mtp.kv_commands, bs as u32),
-                MtpPass::Draft => self.encode_cmds(&mut cp, &mtp.commands, 1),
-                MtpPass::ShortDraft => {
-                    self.encode_cmds(&mut cp, &mtp.commands[..mtp.head_start], 1);
-                    self.encode_cmds(&mut cp, &mtp.shortlist_head, 1);
-                }
+    fn encode_mtp(&self, cp: &mut wgpu::ComputePass, pass: MtpPass, bs: u32) {
+        let mtp = self.mtp.as_ref().unwrap();
+        let encode = |cp: &mut wgpu::ComputePass, cmds| self.encode_cmds(cp, cmds, bs, &self.p_dn_ssm);
+        match pass {
+            MtpPass::Cache => encode(cp, &mtp.kv_commands),
+            MtpPass::Draft(RecursiveHead::Full) => encode(cp, &mtp.commands),
+            MtpPass::Draft(head) => {
+                let (block, head) = mtp.draft_parts(head);
+                encode(cp, block);
+                encode(cp, head);
             }
         }
+    }
+
+    /// MTP row t uses target hidden[t] and the embedding of token[t+1]. For
+    /// cache-only steps the lower scratch lanes are overwritten, but any source
+    /// lanes at or above tokens.len() remain available for the next draft.
+    fn run_mtp(&mut self, tokens: &[usize], pos: usize, src_lane: usize, pass: MtpPass) -> Result<(), String> {
+        self.stage_mtp(tokens, pos, src_lane, pass);
+        let bs = tokens.len();
+        if let Some(mut qsa) = self.qsa.take() {
+            let result = self.run_qsa_mtp(&mut qsa, bs, pos, pass);
+            self.qsa = Some(qsa);
+            result?;
+            self.mtp.as_mut().unwrap().next_pos = pos + bs;
+            return Ok(());
+        }
+        let draft = pass != MtpPass::Cache;
+        let markers = self.decode_timing.as_mut().map(|t| t.mark_pass(if draft { Stage::Draft } else { Stage::Cache }));
+        let profile = markers.zip(self.decode_timing.as_ref());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        if let Some((p, t)) = profile { p.start_pass(t, &mut enc); }
+        {
+            let mut cp = enc.begin_compute_pass(&Default::default());
+            self.encode_mtp(&mut cp, pass, bs as u32);
+        }
+        if let Some((p, t)) = profile { p.end_pass(t, &mut enc); }
         if draft {
             enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.readback_buf, 0, (bs * 4) as u64);
+            if let Some((p, t)) = profile { p.end_copy(t, &mut enc); }
         }
         self.queue.submit(Some(enc.finish()));
         self.mtp.as_mut().unwrap().next_pos = pos + bs;
+        Ok(())
     }
 
     /// Populate the MTP attention prefix without computing Q, MoE or logits.
-    pub fn mtp_cache_gpu(&mut self, tokens: &[usize], pos: usize, src_lane: usize) {
+    pub fn mtp_cache_gpu(&mut self, tokens: &[usize], pos: usize, src_lane: usize) -> Result<(), String> {
         if !tokens.is_empty() {
-            self.run_mtp(tokens, pos, src_lane, MtpPass::Cache);
+            self.run_mtp(tokens, pos, src_lane, MtpPass::Cache)?;
         }
+        Ok(())
     }
 
     /// The first row uses real target hidden; deeper rows use the draft block's
     /// own pre-mixer hidden in lane 0. Only the first KV row is authoritative.
-    pub fn mtp_draft_gpu(&mut self, mut token: usize, pos: usize, src_lane: usize, out: &mut [usize]) -> usize {
+    pub(crate) fn mtp_draft_gpu(&mut self, mut token: usize, pos: usize, src_lane: usize, out: &mut [usize], recursive_head: RecursiveHead) -> Result<usize, String> {
         assert!(!out.is_empty());
         let mut count = 0;
         for (i, proposal) in out.iter_mut().enumerate() {
-            let (lane, pass) = if i == 0 { (src_lane, MtpPass::Draft) } else { (0, MtpPass::ShortDraft) };
-            self.run_mtp(&[token], pos + i, lane, pass);
-            let id = self.read_argmax(1)[0];
-            token = if i != 0 && id >= MTP_SHORTLIST_ROWS { STOP_TOKENS[id - MTP_SHORTLIST_ROWS] } else { id };
+            let (lane, head) = if i == 0 { (src_lane, RecursiveHead::Full) } else { (0, recursive_head) };
+            self.run_mtp(&[token], pos + i, lane, MtpPass::Draft(head))?;
+            token = head.token(self.read_argmax(1)[0]);
             *proposal = token;
             count += 1;
             if STOP_TOKENS.contains(&token) { break; }
@@ -1741,22 +2032,39 @@ impl GpuRunner {
         // Teacher-forced cache writes after verification replace the tentative
         // suffix before it is visible again, even when a draft was accepted.
         self.mtp.as_mut().unwrap().next_pos = pos + 1;
-        count
+        Ok(count)
     }
 
     /// Restore the packed recurrent state and CPU Engram history after the last
     /// accepted lane. Its target hidden and prefix KV already exist in place.
-    pub fn restore_linear_snap(&mut self, lane: usize) {
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        let sz = self.linear_state_buf.size();
-        enc.copy_buffer_to_buffer(&self.linear_state_snap_buf, lane as u64 * sz, &self.linear_state_buf, 0, sz);
-        self.queue.submit(Some(enc.finish()));
+    pub(crate) fn restore_linear_snap(&mut self, lane: usize, defer: bool) {
         self.ple_prev_tokens = self.ple_snaps[lane];
+        if defer {
+            debug_assert!(self.qsa.is_none() && self.pending_linear_snap.is_none());
+            // MTP reads target hidden/KV, not DeltaNet's packed recurrent
+            // state. Restore just before the next target pass reads it.
+            self.pending_linear_snap = Some(lane);
+        } else {
+            self.submit_linear_restore(lane);
+        }
     }
 
-    fn forward_batch(&mut self, tokens: &[usize], pos: usize, save_snap: bool, logits: bool, timing: Option<&ForwardTiming>) -> Vec<usize> {
+    fn encode_linear_restore(&self, enc: &mut wgpu::CommandEncoder, lane: usize) {
+        let sz = self.linear_state_buf.size();
+        enc.copy_buffer_to_buffer(&self.linear_state_snap_buf, lane as u64 * sz, &self.linear_state_buf, 0, sz);
+    }
+
+    fn submit_linear_restore(&self, lane: usize) {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.encode_linear_restore(&mut enc, lane);
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    fn forward_batch(&mut self, tokens: &[usize], pos: usize, save_snap: bool, logits: bool, timing: Option<&ForwardTiming>, kernels: VerifierKernels) -> Result<Vec<usize>, String> {
         let bs = tokens.len();
-        assert!((1..=MAX_BATCH).contains(&bs) && pos + bs <= MAX_SEQ);
+        let limit = if save_snap || logits { MAX_BATCH } else { self.prefill_batch_limit() };
+        assert!((1..=limit).contains(&bs) && pos + bs <= self.max_seq);
+        assert!(bs <= MAX_BATCH || bs % MAX_BATCH == 0);
         debug_assert!(logits || timing.is_none());
         let snap_count = if save_snap { bs - 1 } else { 0 };
         let control = [bs as f32, snap_count as f32];
@@ -1787,7 +2095,26 @@ impl GpuRunner {
             self.write_layer_op(slot, &op);
         }
 
+        // Only verifier batches with proper prefixes can use these kernels.
+        // Ordinary decode, prefill (even B=4) and MTP keep the legacy pipeline.
+        let kernels = if snap_count > 0 { kernels } else { VerifierKernels::LEGACY };
+        if let Some(mut qsa) = self.qsa.take() {
+            debug_assert!(self.pending_linear_snap.is_none());
+            let result = self.forward_qsa(&mut qsa, bs, pos, logits, kernels);
+            self.qsa = Some(qsa);
+            return result;
+        }
+        let dn_ssm = if kernels.retain_ssm {
+            self.p_dn_ssm_retain.as_ref().unwrap_or(&self.p_dn_ssm)
+        } else {
+            &self.p_dn_ssm
+        };
+        let markers = self.decode_timing.as_mut().map(|t| t.mark_pass(Stage::Verify));
+        let profile = markers.zip(self.decode_timing.as_ref());
+        debug_assert!(profile.is_none() || (timing.is_none() && logits));
         let mut enc = self.device.create_command_encoder(&Default::default());
+        if let Some(lane) = self.pending_linear_snap.take() { self.encode_linear_restore(&mut enc, lane); }
+        if let Some((p, t)) = profile { p.start_pass(t, &mut enc); }
         {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: None,
@@ -1797,35 +2124,53 @@ impl GpuRunner {
             if let Some(timing) = timing.filter(|t| !t.spans.is_empty()) {
                 let mut start = 0;
                 for (i, span) in timing.spans.iter().enumerate() {
-                    self.encode_cmds(&mut cp, &cmds[start..span.end], bs as u32);
+                    self.encode_cmds(&mut cp, &cmds[start..span.end], bs as u32, dn_ssm);
                     start = span.end;
                     if start < cmds.len() {
                         cp.write_timestamp(&timing.queries, i as u32 + 1);
                     }
                 }
             } else {
-                self.encode_cmds(&mut cp, cmds, bs as u32);
+                self.encode_cmds(&mut cp, cmds, bs as u32, dn_ssm);
             }
         }
+        if let Some((p, t)) = profile { p.end_pass(t, &mut enc); }
         if logits {
             enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.readback_buf, 0, (bs * 4) as u64);
+            if let Some((p, t)) = profile { p.end_copy(t, &mut enc); }
             if let Some(probe) = &self.routing_probe { probe.encode_copy(&mut enc); }
         }
         if let Some(timing) = timing {
             timing.resolve(&mut enc);
         }
         self.queue.submit(Some(enc.finish()));
-        if logits { self.read_argmax(bs) } else { Vec::new() }
+        Ok(if logits { self.read_argmax(bs) } else { Vec::new() })
     }
 
     /// Process a known prefix; only the last batch needs logits.
-    pub fn prefill_batch_gpu(&mut self, tokens: &[usize], pos: usize, logits: bool) -> Vec<usize> {
-        self.forward_batch(tokens, pos, false, logits, None)
+    pub(crate) fn prefill_batch_limit(&self) -> usize {
+        if self.qsa.is_some() { QSA_PREFILL_BATCH } else { MAX_BATCH }
+    }
+
+    pub fn prefill_batch_gpu(&mut self, tokens: &[usize], pos: usize, logits: bool) -> Result<Vec<usize>, String> {
+        self.forward_batch(tokens, pos, false, logits, None, VerifierKernels::LEGACY)
     }
 
     /// Verify speculative tokens and keep a checkpoint for each proper prefix.
-    pub fn verify_batch_gpu(&mut self, tokens: &[usize], pos: usize) -> Vec<usize> {
-        self.forward_batch(tokens, pos, tokens.len() > 1, true, None)
+    pub fn verify_batch_gpu(&mut self, tokens: &[usize], pos: usize) -> Result<Vec<usize>, String> {
+        self.verify_batch_gpu_with_kernels(tokens, pos, VerifierKernels::OPT_IN)
+    }
+
+    pub(crate) fn verify_batch_gpu_with_kernels(&mut self, tokens: &[usize], pos: usize, kernels: VerifierKernels) -> Result<Vec<usize>, String> {
+        self.forward_batch(tokens, pos, tokens.len() > 1, true, None, kernels)
+    }
+
+    pub(crate) fn check_verifier_kernel(&self, kernel: VerifierKernel) -> Result<(), String> {
+        match kernel {
+            VerifierKernel::SsmRetain if self.p_dn_ssm_retain.is_none() =>
+                Err("SSM retain needs QWEN4_DN_SSM_RETAIN=1 and at least 32000 bytes of workgroup storage".into()),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn collect_routing(&self, batch: usize, stats: &mut RoutingStats) -> Result<(), String> {
@@ -1834,48 +2179,94 @@ impl GpuRunner {
 
     /// Run ALL 40 layers + lm_head + argmax in ONE GPU submit!
     pub fn forward_token_gpu(&mut self, token_id: usize, pos: usize) -> usize {
-        self.forward_batch(&[token_id], pos, false, true, None)[0]
+        self.forward_batch(&[token_id], pos, false, true, None, VerifierKernels::LEGACY).unwrap()[0]
     }
 
-    fn bench_verifier(&mut self, tokens: &[usize], context: usize, bs: usize, samples: usize, timing: Option<&ForwardTiming>) -> ForwardStats {
+    fn bench_verifier(&mut self, tokens: &[usize], context: usize, bs: usize, measured: std::ops::Range<usize>, timing: Option<&ForwardTiming>, kernels: VerifierKernels) -> (ForwardStats, Vec<usize>) {
         self.reset_state();
         for (i, chunk) in tokens[..context].chunks(MAX_BATCH).enumerate() {
             let pos = i * MAX_BATCH;
-            self.prefill_batch_gpu(chunk, pos, pos + chunk.len() == context);
+            self.prefill_batch_gpu(chunk, pos, pos + chunk.len() == context).unwrap();
         }
         let mut stats = ForwardStats::default();
-        for (i, batch) in tokens[context..context + bs * samples].chunks_exact(bs).enumerate() {
+        let mut predictions = Vec::with_capacity(bs * measured.end);
+        for (i, batch) in tokens[context..context + bs * measured.end].chunks_exact(bs).enumerate() {
+            if i < measured.start {
+                predictions.extend(self.verify_batch_gpu_with_kernels(batch, context + i * bs, kernels).unwrap());
+                continue;
+            }
             let t0 = Instant::now();
-            self.forward_batch(batch, context + i * bs, bs > 1, true, timing);
+            let preds = self.forward_batch(batch, context + i * bs, bs > 1, true, timing, kernels).unwrap();
             let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
             stats.wall_ms += wall_ms;
+            predictions.extend(preds);
             if let Some(timing) = timing { timing.collect(&self.device, &self.queue, wall_ms, &mut stats); }
         }
-        stats
+        (stats, predictions)
+    }
+
+    fn bench_ssm_abba(&mut self, tokens: &[usize], short: usize, pass: Option<&ForwardTiming>, detail: Option<&ForwardTiming>) {
+        const WARMUP: usize = 4;
+        const SAMPLES: usize = 8;
+        println!("[SSM A/B] Same loaded verifier and teacher-forced inputs; {WARMUP} warmup and {SAMPLES} measured batches per arm. Not decode tok/s.");
+        for context in [short, 416] {
+            for bs in 1..=MAX_BATCH {
+                let mut expected = None;
+                for (mode, timing) in [("pass", pass), ("marked", detail)] {
+                    if mode == "marked" && timing.is_none() { continue; }
+                    // Rebuild the same prefix for each arm. This keeps the recurrent
+                    // and attention inputs identical without another VRAM checkpoint.
+                    for (i, candidate) in [false, true, true, false].into_iter().enumerate() {
+                        let kernels = if candidate { VerifierKernels::OPT_IN } else { VerifierKernels::LEGACY };
+                        let (stats, preds) = self.bench_verifier(tokens, context, bs, WARMUP..WARMUP + SAMPLES, timing, kernels);
+                        if let Some(reference) = &expected {
+                            assert_eq!(&preds, reference, "SSM verifier parity ctx={context} B={bs} {mode} arm={}", i + 1);
+                        } else {
+                            expected = Some(preds);
+                        }
+                        let path = match (candidate, bs) {
+                            (false, _) => "legacy",
+                            (true, 1) => "legacy-control",
+                            (true, _) => "retained",
+                        };
+                        let gpu = timing.map_or(String::new(), |_| format!(", {}", stats.gpu_summary(SAMPLES)));
+                        let detail = stats.stages.get("DeltaNet SSM")
+                            .map_or(String::new(), |&(_, ms)| format!(", SSM interval {:.2} ms", ms / stats.gpu_samples as f64));
+                        println!("[SSM A/B ctx={context} B={bs} {mode} arm={}] {path}: {:.2} ms wall{gpu}{detail}",
+                            i + 1, stats.wall_ms / SAMPLES as f64);
+                    }
+                }
+                println!("[SSM A/B ctx={context} B={bs}] Teacher-forced argmax parity across arms: OK");
+            }
+        }
     }
 
     /// Time the real verifier schedule, without removing/reordering any dispatches.
     pub fn bench_breakdown(&mut self) {
         // Known chat prefix and teacher-forced continuation ("Write a short story about GPUs").
         let prompt = [248045usize, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 2716, 3255, 883, 264, 4778, 21966, 13, 248046, 198, 248045, 74455, 198, 248068];
-        let tokens: Vec<_> = prompt.iter().copied().cycle().take(MAX_SEQ).collect();
-        let pass = ForwardTiming::new(&self.device, &self.commands, self.head_start, false);
-        let detail = ForwardTiming::new(&self.device, &self.commands, self.head_start, true);
+        let tokens: Vec<_> = prompt.iter().copied().cycle().take(DEFAULT_MAX_SEQ).collect();
+        let pass = ForwardTiming::new(&self.device, &self.commands, self.head_start, ForwardMarkers::Pass);
+        let detail = ForwardTiming::new(&self.device, &self.commands, self.head_start, ForwardMarkers::All);
         if pass.is_none() {
             println!("[Bench] GPU timestamps unavailable on this device; reporting wall time only");
         } else if detail.is_none() {
             println!("[Bench] Per-stage timestamps unavailable; reporting whole compute passes");
+        }
+        if self.p_dn_ssm_retain.is_some() {
+            self.bench_ssm_abba(&tokens, prompt.len(), pass.as_ref(), detail.as_ref());
+            return;
         }
         const SAMPLES: usize = 6;
         let n = SAMPLES as f64;
         for context in [prompt.len(), 416] {
             for bs in 1..=MAX_BATCH {
                 if context > prompt.len() && bs != 1 && bs != MAX_BATCH { continue; }
-                let stats = self.bench_verifier(&tokens, context, bs, SAMPLES, pass.as_ref());
+                let (stats, _) = self.bench_verifier(&tokens, context, bs, 0..SAMPLES, pass.as_ref(), VerifierKernels::LEGACY);
                 let gpu = pass.as_ref().map_or(String::new(), |_| format!(", {}", stats.gpu_summary(SAMPLES)));
                 println!("[Verifier ctx={context} B={bs}] {:.2} ms wall{gpu} (mean of {SAMPLES})", stats.wall_ms / n);
                 if let Some(detail) = detail.as_ref().filter(|_| bs == 1 || bs == MAX_BATCH) {
-                    let stats = self.bench_verifier(&tokens, context, bs, SAMPLES, Some(detail));
+                    let (stats, _) = self.bench_verifier(&tokens, context, bs, 0..SAMPLES, Some(detail), VerifierKernels::LEGACY);
                     println!("  Stage markers: {:.2} ms wall, {} (includes synchronization)", stats.wall_ms / n, stats.gpu_summary(SAMPLES));
                     let gpu_samples = stats.gpu_samples as f64;
                     let mut stages: Vec<_> = stats.stages.into_iter().collect();
@@ -1893,7 +2284,7 @@ impl GpuRunner {
             for (pos, &t) in prompt.iter().enumerate() {
                 next_tok = self.forward_token_gpu(t, pos);
                 if pos + 1 < prompt.len() {
-                    self.mtp_cache_gpu(&[prompt[pos + 1]], pos, 0);
+                    self.mtp_cache_gpu(&[prompt[pos + 1]], pos, 0).unwrap();
                 }
             }
             let mut hits = 0usize;
@@ -1903,7 +2294,7 @@ impl GpuRunner {
                 let pos = prompt.len() + step;
                 let tm = Instant::now();
                 let mut draft = [0];
-                self.mtp_draft_gpu(next_tok, pos - 1, 0, &mut draft);
+                self.mtp_draft_gpu(next_tok, pos - 1, 0, &mut draft, RecursiveHead::Shortlist).unwrap();
                 total_ms += tm.elapsed().as_secs_f64() * 1000.0;
                 let actual = self.forward_token_gpu(next_tok, pos);
                 if draft[0] == actual { hits += 1; }
@@ -1944,17 +2335,16 @@ fn shader_compiler(source: &str) -> impl Fn(&str, &[(&str, f64)]) {
 
 #[cfg(test)]
 #[test]
-fn e8_pair_shader_specializations_compile_without_a_gpu() {
+fn e8_gate_up_tile_shader_specializations_compile_without_a_gpu() {
     let compile = shader_compiler(include_str!("shaders/gpu_e8.wgsl"));
-    compile("fwht_batch", &[("E8_PAIR_ROUTES", 1.0)]);
     for quant_mode in [1.0, 2.0] {
-        for down in [0.0, 1.0] {
-            compile("e8_moe_pair_8", &[
-                ("E8_DIRECT_SLAB", 1.0), ("E8_MED_LUT", 1.0),
-                ("E8_QUANT_MODE", quant_mode), ("E8_PAIR_DOWN", down),
+        for lut in [0.0, 1.0] {
+            compile("e8_moe_gate_up_tile4", &[
+                ("E8_DIRECT_SLAB", 1.0), ("E8_MED_LUT", lut), ("E8_QUANT_MODE", quant_mode),
             ]);
         }
     }
+    compile("e8_moe_down_high_tile4", &[("E8_DIRECT_SLAB", 1.0), ("E8_QUANT_MODE", 1.0)]);
 }
 
 #[cfg(test)]
@@ -1971,3 +2361,8 @@ fn q8_tile_shader_specializations_compile_without_a_gpu() {
         }
     }
 }
+
+#[cfg(test)]
+mod q8_tests;
+#[cfg(test)]
+mod swiglu_fwht_tests;

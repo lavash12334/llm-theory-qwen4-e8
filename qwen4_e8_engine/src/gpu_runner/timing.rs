@@ -1,6 +1,11 @@
 use super::OpCmd;
 use std::collections::BTreeMap;
 
+pub(super) mod decode;
+
+#[derive(Clone, Copy)]
+pub(super) enum ForwardMarkers { Pass, All }
+
 pub(super) struct TimingSpan {
     pub end: usize,
     label: &'static str,
@@ -57,6 +62,10 @@ fn gpu_duration(ticks: &[u64], ms_per_tick: f64, wall_ms: f64) -> Result<f64, Ti
 }
 
 impl ForwardStats {
+    pub fn mean_gpu_ms(&self) -> Option<f64> {
+        (self.gpu_samples != 0).then(|| self.gpu_ms / self.gpu_samples as f64)
+    }
+
     pub fn gpu_summary(&self, samples: usize) -> String {
         let valid = self.gpu_samples;
         let duration = if valid == 0 {
@@ -74,7 +83,8 @@ impl ForwardStats {
 }
 
 impl ForwardTiming {
-    pub fn new(device: &wgpu::Device, cmds: &[OpCmd], head_start: usize, detail: bool) -> Option<Self> {
+    pub fn new(device: &wgpu::Device, cmds: &[OpCmd], head_start: usize, markers: ForwardMarkers) -> Option<Self> {
+        let detail = !matches!(markers, ForwardMarkers::Pass);
         let mut needed = wgpu::Features::TIMESTAMP_QUERY;
         if detail { needed |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES; }
         if !device.features().contains(needed) { return None; }
@@ -96,6 +106,7 @@ impl ForwardTiming {
                     HcNormDiv { .. } | HcMix { .. } | HyperAdd { .. } => "Hyperconnection ops",
                     RouterTopk8 { .. } => "MoE router top-8",
                     Fwht { .. } => "MoE FWHT",
+                    SwigluFwhtDown { .. } => "MoE SwiGLU + down FWHT",
                     MoeGateUp8 { .. } => "E8 gate/up",
                     MoeDown8 { .. } => "E8 down + reduce",
                     Argmax { .. } => "Argmax",
@@ -110,6 +121,21 @@ impl ForwardTiming {
                 }
             }
         }
+        Self::with_spans(device, spans)
+    }
+
+    pub(super) fn mtp_step(device: &wgpu::Device, block_end: usize, head_len: usize) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES) {
+            return None;
+        }
+        Self::with_spans(device, vec![
+            TimingSpan { end: block_end, label: "MTP block", dispatches: block_end as u32 + 1 }, // down + reduce
+            TimingSpan { end: block_end + head_len - 1, label: "lm_head", dispatches: head_len as u32 - 1 },
+            TimingSpan { end: block_end + head_len, label: "Argmax", dispatches: 1 },
+        ])
+    }
+
+    fn with_spans(device: &wgpu::Device, spans: Vec<TimingSpan>) -> Option<Self> {
         let count = (spans.len() as u32 + 1).max(2);
         if count > wgpu::QUERY_SET_MAX_QUERIES { return None; }
         let queries = device.create_query_set(&wgpu::QuerySetDescriptor {

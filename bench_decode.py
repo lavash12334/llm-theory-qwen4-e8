@@ -32,7 +32,10 @@ ORDINARY_CASES = {
     "go_worker": "Show a small Go worker pool that processes numbered jobs and stops promptly when the context is canceled. Explain who closes each channel.",
 }
 SUITES = {"regression": CASES, "ordinary": ORDINARY_CASES}
-MODES = ("off", "ngram", "mtp", "auto")
+DEFAULT_MODES = ("off", "ngram", "mtp", "auto")
+MODES = (*DEFAULT_MODES, "adaptive")
+FIXED_MTP_MODES = ("mtp", "auto")
+MTP_MODES = (*FIXED_MTP_MODES, "adaptive")
 STABILITY_TPS = 70.0
 MAX_CONTEXT = 512
 PADDING = (
@@ -68,6 +71,11 @@ def first_difference(expected, actual):
     return next((i for i, (a, b) in enumerate(zip(expected, actual)) if a != b), min(len(expected), len(actual)))
 
 
+def describe_draft_reasons(reasons):
+    counts = " ".join(f"{why}={count}" for why, count in sorted(reasons.items()) if count)
+    return f"; draft policy: {counts or 'no decisions'}"
+
+
 @dataclass
 class DecodeTotals:
     tokens: int = 0
@@ -77,6 +85,7 @@ class DecodeTotals:
     accepted: list[int] = field(default_factory=lambda: [0, 0, 0])
     proposed: list[int] = field(default_factory=lambda: [0, 0, 0])
     speeds: list[float] = field(default_factory=list)
+    draft_reasons: Counter = field(default_factory=Counter)
 
     def add(self, decoded, stats):
         self.tokens += decoded
@@ -86,6 +95,7 @@ class DecodeTotals:
         for totals, key in ((self.accepted, "mtp_accepted_by_depth"), (self.proposed, "mtp_proposed_by_depth")):
             for depth, count in enumerate(stats.get(key, ())):
                 totals[depth] += count
+        self.draft_reasons.update(stats.get("draft_policy", {}))
         speed = decoded * 1000.0 / max(stats["ms"], 0.001)
         self.speeds.append(speed)
         return speed
@@ -99,6 +109,37 @@ class DecodeTotals:
         if self.rollbacks:
             detail += f"; {self.rollbacks} partial rollbacks"
         return detail
+
+
+@dataclass
+class ProfileTotals:
+    cycles: int = 0
+    wall_ms: float = 0.0
+    totals: Counter = field(default_factory=Counter)
+    rejected: Counter = field(default_factory=Counter)
+
+    def add(self, stats):
+        self.cycles += stats["verify_cycles"]
+        self.wall_ms += stats["ms"]
+        profile = stats.get("profile")
+        if profile is None:
+            raise RuntimeError("Engine did not return an opt-in decode cycle profile")
+        self.totals.update({k: v for k, v in profile.items() if k != "rejected" and v is not None})
+        self.rejected.update(profile["rejected"])
+
+    def summary(self):
+        if not self.cycles:
+            return "no decode cycles"
+        per_cycle = lambda key: f"{self.totals[key] / self.cycles:.2f}"
+        copy = per_cycle("gpu_readback_ms") if "gpu_readback_ms" in self.totals else "unavailable"
+        valid, samples = self.totals["valid_samples"], self.totals["samples"]
+        gpu = (f"verify {per_cycle('verify_ms')}, MTP draft {per_cycle('mtp_draft_ms')}, "
+               f"MTP cache {per_cycle('mtp_cache_ms')}, GPU readback {copy}") if valid else "GPU times unavailable"
+        remainder = "remainder (includes unmeasured GPU work)" if valid != samples or copy == "unavailable" else "remainder"
+        reasons = "; " + ", ".join(f"{count} {why}" for why, count in sorted(self.rejected.items())) if self.rejected else ""
+        return (f"{self.wall_ms / self.cycles:.2f} ms/cycle wall over {self.cycles} cycles; {gpu}, "
+                f"{remainder} {per_cycle('remainder_ms')}; CPU map/wait {per_cycle('cpu_map_wait_ms')} (overlaps GPU); "
+                f"{valid}/{samples} valid timestamp samples{reasons}")
 
 
 def exchange(proc, query):
@@ -130,6 +171,123 @@ def exchange(proc, query):
                 raise RuntimeError("Streamed token IDs differ from the final response")
             reply["ttft_ms"] = first_ms
         return reply
+
+
+def request_decode(proc, tokens, mode, count, depth, *, stream=False, profile=False, kv_host=False, kernel=None):
+    query = {"tokens": tokens, "max_new_tokens": count, "speculation": mode}
+    if depth > 1 or mode == "adaptive":
+        query["mtp_depth"] = depth
+    if stream:
+        query["stream"] = True
+    if profile:
+        query["profile_decode"] = True
+    if kernel is not None:
+        query["verify_kernel"] = kernel
+    reply = exchange(proc, query)
+    stats = reply["decode"]
+    if mode in MTP_MODES and stats.get("mtp_depth") != depth:
+        option = "--adaptive-cap" if mode == "adaptive" else "--mtp-depth"
+        raise RuntimeError(f"Engine did not honor {option}")
+    if mode == "adaptive":
+        trace = stats.get("draft_policy")
+        if not isinstance(trace, dict) or not trace or any(type(n) is not int or n < 0 for n in trace.values()):
+            raise RuntimeError("Engine did not return valid adaptive draft policy reason counts")
+    if kv_host and reply.get("kv_location") != "host":
+        raise RuntimeError("Engine did not confirm host KV mode")
+    if kernel is not None:
+        if reply.get("verify_kernel") != kernel:
+            raise RuntimeError(f"Engine did not confirm verifier kernel {kernel}")
+        batches = stats.get("verify_batches")
+        if (not isinstance(batches, list) or len(batches) != 4 or any(type(n) is not int or n < 0 for n in batches)
+                or sum(batches) != stats["verify_cycles"] or (mode == "off" and any(batches[1:]))):
+            raise RuntimeError("Engine did not return valid verifier batch counts")
+    return reply
+
+
+KERNEL_CANDIDATES = {"ssm-retain": "ssm_retain", "q8-rows2": "q8_rows2", "e8-group": "e8_group"}
+
+
+def bench_kernel_abba(command, cases, reference, variants, candidate, count, warmup, repeat):
+    """Change only the verifier kernel in consecutive real decode requests."""
+    arms = ("legacy", candidate, candidate, "legacy")
+    totals = defaultdict(DecodeTotals)
+    batch_counts = defaultdict(Counter)
+    matched_reference = matched_control = matched_off = warm_requests = 0
+    print(f"Real decode ABBA: legacy / {candidate} / {candidate} / legacy per case and mode; "
+          f"off, if selected, is a separate B=1 control. Warm each kernel up to {warmup} IDs before its first measurement.", flush=True)
+
+    def check(expected, output, name, source):
+        if expected != output:
+            i = first_difference(expected, output)
+            raise RuntimeError(f"{name}: mismatch vs {source} at output ID {i} ({expected[i:i+1]} vs {output[i:i+1]})")
+
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8") as proc:
+        try:
+            # Warm both pipelines at each context length. Keep the measured
+            # ABBA sequence free of extra generations or process restarts.
+            warmed = set()
+            for (context, name), tokens in cases.items():
+                expected = reference[name]["output"][:warmup]
+                for mode, depth, label in variants:
+                    if (context, label) in warmed:
+                        continue
+                    for kernel in (("legacy",) if mode == "off" else ("legacy", candidate)):
+                        reply = request_decode(proc, tokens, mode, warmup, depth, kernel=kernel)
+                        check(expected, reply["generated_tokens"], f"{name}/{label}/{kernel} warmup", "reference")
+                        warm_requests += 1
+                    warmed.add((context, label))
+            for (context, name), tokens in cases.items():
+                expected = reference[name]["output"][:count]
+                for trial in range(1, repeat + 1):
+                    off = None
+                    for mode, depth, label in variants:
+                        control = schedule = None
+                        for arm, kernel in enumerate(("legacy",) if mode == "off" else arms, 1):
+                            tag = f"{name} {label} trial={trial} arm={arm}"
+                            reply = request_decode(proc, tokens, mode, count, depth, kernel=kernel)
+                            output, stats = reply["generated_tokens"], reply["decode"]
+                            check(expected, output, tag, "reference")
+                            matched_reference += 1
+                            if mode == "off":
+                                off = output
+                            elif off is not None:
+                                check(off, output, tag, "off")
+                                matched_off += 1
+                            counters = {key: value for key, value in stats.items() if key != "ms"}
+                            if arm == 1:
+                                control, schedule = output, counters
+                            else:
+                                check(control, output, tag, "arm 1")
+                                if schedule != counters:
+                                    raise RuntimeError(f"{tag}: proposal, acceptance, batch or rollback counts changed vs arm 1")
+                                matched_control += kernel == candidate
+                            cycles = stats["verify_cycles"]
+                            if cycles <= 0 or stats["ms"] <= 0:
+                                raise RuntimeError(f"{tag}: no measured decode cycles")
+                            key = context, label, kernel
+                            decoded = len(output) - 1
+                            rate = totals[key].add(decoded, stats)
+                            batches = stats["verify_batches"]
+                            batch_counts[key].update(dict(enumerate(batches, start=1)))
+                            b = "/".join(map(str, batches))
+                            print(f"[Kernel ABBA {tag}] {kernel}: {rate:.3f} tok/s, {stats['ms'] / cycles:.3f} ms/cycle; "
+                                  f"{decoded} decoded, {cycles} cycles, {stats['ms']:.3f} ms, B1/2/3/4={b}, "
+                                  f"{stats['partial_rollbacks']} partial rollbacks", flush=True)
+        finally:
+            proc.stdin.close()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Engine exited with code {proc.returncode}")
+    if not any(sum(batches[i] for i in (2, 3, 4)) for key, batches in batch_counts.items() if key[2] == candidate):
+        raise RuntimeError("No candidate requests exercised a verifier batch B>=2")
+    for (context, label, kernel), total in totals.items():
+        b = "/".join(str(batch_counts[context, label, kernel][i]) for i in range(1, 5))
+        print(f"[Kernel ABBA aggregate ctx={context or 'short'} {label}] {kernel}: {total.tokens * 1000 / total.ms:.3f} tok/s, "
+              f"{total.ms / total.cycles:.3f} ms/cycle; {total.tokens / total.cycles:.3f} tok/cycle, "
+              f"{len(total.speeds)} requests, B1/2/3/4={b}, {total.rollbacks} partial rollbacks")
+    print(f"Greedy token parity vs reference: OK ({matched_reference}/{matched_reference} measured, {warm_requests}/{warm_requests} warmup)")
+    print(f"Greedy token and decode schedule parity of candidate vs matched controls: OK ({matched_control}/{matched_control})")
+    if matched_off:
+        print(f"Greedy token parity vs off: OK ({matched_off}/{matched_off})")
 
 
 def describe_routes(stats):
@@ -209,9 +367,13 @@ def main():
     parser.add_argument("--tokenizer", default=".")
     parser.add_argument("--max-new-tokens", type=int, default=96)
     parser.add_argument("--repeat", type=int, default=1)
-    parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
+    parser.add_argument("--warmup-tokens", type=int, default=0,
+                        help="Warm every requested prompt size and mode/depth with this many output tokens before measurement")
+    parser.add_argument("--modes", nargs="+", choices=MODES, default=DEFAULT_MODES)
     parser.add_argument("--mtp-depth", nargs="+", type=int, choices=(1, 2, 3), default=[1],
-                        help="MTP proposals per cycle (one depth or several for A/B)")
+                        help="Fixed MTP depth for mtp/auto (one depth or several for A/B)")
+    parser.add_argument("--adaptive-cap", type=int, choices=(1, 2),
+                        help="Maximum adaptive proposals per cycle (default: 2)")
     parser.add_argument("--suite", choices=SUITES, default="regression", help="Use ordinary for mixed text/code without forced repetitions")
     parser.add_argument("--cases", nargs="+", help="Select cases from the chosen suite (default: all)")
     parser.add_argument("--prompt-tokens", nargs="+", type=int, default=[0], help="Exact padded prompt sizes; 0 uses the original prompts")
@@ -223,12 +385,17 @@ def main():
     parser.add_argument("--oracle-no-mtp", action="store_true", help="Leave MTP weights unloaded during the oracle (VRAM A/B)")
     parser.add_argument("--oracle-routing", action="store_true", help="Count reusable expert weight payload within each oracle batch; no timings")
     parser.add_argument("--stream", action="store_true", help="Check streamed IDs and measure first-token latency to the local JSONL client")
+    parser.add_argument("--profile-decode", action="store_true", help="Diagnostic auto d1 cycle breakdown, not a throughput benchmark")
+    parser.add_argument("--kernel-abba", choices=KERNEL_CANDIDATES,
+                        help="Compare one opted-in verifier kernel against legacy in real decode in one process")
     parser.add_argument("--kv-host", action="store_true", help="Use host-visible attention KV (experimental Vulkan mode)")
     parser.add_argument("--require-stable", action="store_true", help="For each prompt size, require at least 70 decode tok/s on 90%% of requests in --gate-mode")
     parser.add_argument("--gate-mode", choices=MODES, default="auto")
     args = parser.parse_args()
     if args.repeat < 1 or args.max_new_tokens < 1:
         parser.error("--repeat and --max-new-tokens must be positive")
+    if args.warmup_tokens < 0 or (args.warmup_tokens and args.oracle_batch):
+        parser.error("--warmup-tokens must be nonnegative and is for the decode benchmark")
     if any(not 0 <= n < MAX_CONTEXT for n in args.prompt_tokens):
         parser.error(f"--prompt-tokens must be in 0..{MAX_CONTEXT - 1}")
     if args.save_reference and "off" not in args.modes:
@@ -241,9 +408,17 @@ def main():
         parser.error("--oracle-compare-snapshots, --oracle-no-mtp and --oracle-routing require --oracle-batch")
     if args.oracle_routing and args.oracle_compare_snapshots:
         parser.error("--oracle-routing counts experts and cannot compare snapshot timings")
-    mtp_modes = ("mtp", "auto")
-    if args.mtp_depth != [1] and not any(mode in mtp_modes for mode in args.modes):
+    if args.profile_decode and (args.modes != ["auto"] or args.mtp_depth != [1] or args.oracle_batch
+                                or args.require_stable or args.stream or args.max_new_tokens < 2):
+        parser.error("--profile-decode requires non-streaming decode with --modes auto --mtp-depth 1 and no throughput gate")
+    if args.kernel_abba and (not args.reference or not 2 <= args.warmup_tokens <= args.max_new_tokens
+                             or args.oracle_batch or args.profile_decode or args.stream or args.kv_host
+                             or args.save_reference or args.require_stable or set(args.modes) == {"off"}):
+        parser.error("--kernel-abba needs --reference, at least two warmup IDs, a speculative mode, and ordinary unprofiled GPU decode")
+    if args.mtp_depth != [1] and not any(mode in FIXED_MTP_MODES for mode in args.modes):
         parser.error("--mtp-depth requires mtp or auto in --modes")
+    if args.adaptive_cap is not None and "adaptive" not in args.modes:
+        parser.error("--adaptive-cap requires adaptive in --modes")
     if args.require_stable:
         if args.suite != "ordinary" or args.cases:
             parser.error("--require-stable requires the full ordinary suite")
@@ -254,10 +429,12 @@ def main():
 
     # Run off first, independent of CLI ordering. Keep all variants in the same
     # GPU process and check each of them against the same token IDs.
+    depths_by_mode = dict.fromkeys(FIXED_MTP_MODES, args.mtp_depth)
+    depths_by_mode["adaptive"] = [args.adaptive_cap or 2]
     variants = [
-        (mode, depth, f"{mode}/d{depth}" if mode in mtp_modes and args.mtp_depth != [1] else mode)
+        (mode, depth, f"{mode}/d{depth}" if mode in FIXED_MTP_MODES and args.mtp_depth != [1] else mode)
         for mode in sorted(args.modes, key=lambda mode: mode != "off")
-        for depth in (args.mtp_depth if mode in mtp_modes else [1])
+        for depth in depths_by_mode.get(mode, [1])
     ]
     gate_labels = {label for mode, _, label in variants if mode == args.gate_mode}
 
@@ -278,7 +455,8 @@ def main():
     reference = None
     if args.reference:
         reference = json.loads(args.reference.read_text(encoding="utf-8"))
-        if reference["max_new_tokens"] != args.max_new_tokens:
+        ref_count = reference["max_new_tokens"]
+        if ref_count != args.max_new_tokens and not (args.kernel_abba and args.max_new_tokens <= ref_count):
             parser.error("--max-new-tokens does not match the reference")
         reference = reference["cases"]
         for (_, name), tokens in cases.items():
@@ -299,15 +477,25 @@ def main():
         return
 
     command.append("--serve")
+    if args.profile_decode:
+        command.append("--profile-decode")
+        print("Decode cycle profile: diagnostic timestamps, excluded from decode throughput comparisons.", flush=True)
     if args.kv_host:
         command.append("--kv-host")
-    if not any(mode in mtp_modes for mode in args.modes):
+    if not any(mode in MTP_MODES for mode in args.modes):
         command.append("--no-mtp")
+    if args.kernel_abba:
+        command.append("--bench-decode-kernels")
+        bench_kernel_abba(command, cases, reference, variants, KERNEL_CANDIDATES[args.kernel_abba],
+                          args.max_new_tokens, args.warmup_tokens, args.repeat)
+        return
 
     totals = defaultdict(DecodeTotals)
+    profiles = defaultdict(ProfileTotals)
     ttfts = defaultdict(list)
     saved = {}
     mode_errors, reference_errors = [], []
+    mode_checks = reference_checks = 0
 
     def check_parity(errors, name, mode, expected, output):
         if output != expected:
@@ -315,40 +503,46 @@ def main():
             errors.append(f"{name}/{mode}: mismatch at generated token {idx} ({expected[idx:idx+1]} vs {output[idx:idx+1]})")
 
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8") as proc:
-        def request(tokens, mode, count, depth=1):
-            query = {"tokens": tokens, "max_new_tokens": count, "speculation": mode}
-            if depth > 1:
-                query["mtp_depth"] = depth
-            if args.stream:
-                query["stream"] = True
-            reply = exchange(proc, query)
-            if "mtp_depth" in query and reply["decode"].get("mtp_depth") != depth:
-                raise RuntimeError("Engine did not honor --mtp-depth")
-            if args.kv_host and reply.get("kv_location") != "host":
-                raise RuntimeError("Engine did not confirm host KV mode")
-            return reply
+        def request(tokens, mode, count, depth=1, profile=False):
+            return request_decode(proc, tokens, mode, count, depth, stream=args.stream, profile=profile, kv_host=args.kv_host)
 
         try:
-            request(next(iter(cases.values())), "off", 8)
+            if args.warmup_tokens:
+                warmed = set()
+                for (context, _), tokens in cases.items():
+                    if context not in warmed:
+                        for mode, depth, _ in variants:
+                            request(tokens, mode, args.warmup_tokens, depth)
+                        warmed.add(context)
+                print(f"Warmup: {len(warmed)} prompt sizes x {len(variants)} modes/depths, "
+                      f"up to {args.warmup_tokens} output IDs each; not counted", flush=True)
+            else:
+                request(next(iter(cases.values())), "off", 8)
             for (context, name), tokens in cases.items():
                 expected = None
-                for _ in range(args.repeat):
+                for trial in range(args.repeat):
                     for mode, depth, label in variants:
-                        reply = request(tokens, mode, args.max_new_tokens, depth)
+                        reply = request(tokens, mode, args.max_new_tokens, depth, profile=args.profile_decode)
                         output = reply["generated_tokens"]
                         stats = reply["decode"]
                         count = len(output)
                         # The prefill supplies the first token, outside the decode timer.
                         decoded = max(0, count - 1)
-                        speed = totals[context, label].add(decoded, stats)
                         if mode == "off":
                             saved.setdefault(name, {"prompt": tokens, "output": output})
                             if expected is None:
                                 expected = output
-                        if expected is not None:
+                        if expected is not None and (mode != "off" or trial > 0):
+                            mode_checks += 1
                             check_parity(mode_errors, name, label, expected, output)
                         if reference is not None:
+                            reference_checks += 1
                             check_parity(reference_errors, name, label, reference[name]["output"], output)
+                        if args.profile_decode:
+                            profiles[context].add(stats)
+                            print(f"{name:>10} {label:>7}: profiled {stats['verify_cycles']} cycles, {count} generated", flush=True)
+                            continue
+                        speed = totals[context, label].add(decoded, stats)
                         detail = ""
                         if cycles := stats.get("verify_cycles"):
                             detail += f", {decoded / cycles:.2f} tok/cycle, {stats['ms'] / cycles:.1f} ms/cycle"
@@ -360,6 +554,8 @@ def main():
                         if args.stream:
                             ttfts[context, label].append(reply["ttft_ms"])
                             detail += f", TTFT {reply['ttft_ms']:.0f} ms"
+                        if mode == "adaptive":
+                            detail += describe_draft_reasons(stats["draft_policy"])
                         print(
                             f"{name:>10} {label:>7}: {speed:5.1f} tok/s, {count:3} generated; "
                             f"MTP {stats['mtp_accepted']}/{stats['mtp_proposed']}, "
@@ -376,17 +572,21 @@ def main():
         passed = sum(speed >= STABILITY_TPS for speed in samples)
         first_tokens = ttfts.get((context, mode))
         ttft_summary = f"; warm TTFT median {median(first_tokens):.0f} ms" if first_tokens else ""
+        draft_summary = describe_draft_reasons(total.draft_reasons) if total.draft_reasons else ""
         print(f"{label:>5} {mode:>7} aggregate: {total.tokens * 1000.0 / max(total.ms, 0.001):.1f} tok/s "
               f"(median {median(samples):.1f}, min {min(samples):.1f}, >=70: {passed}/{len(samples)})"
-              f"{total.cycle_summary()}{ttft_summary}")
+              f"{total.cycle_summary()}{ttft_summary}{draft_summary}")
         if args.require_stable and mode in gate_labels and passed * 10 < len(samples) * 9:
             stability_errors.append(f"{label}/{mode}: {passed}/{len(samples)} at >=70 tok/s (need >=90%)")
+    for context, profile in profiles.items():
+        label = str(context) if context else "short"
+        print(f"{label:>5} auto d1 cycle profile: {profile.summary()}")
     for label, errors, checked in (
-        ("within build", mode_errors, "off" in args.modes),
-        ("vs reference", reference_errors, reference is not None),
+        ("within build", mode_errors, mode_checks),
+        ("vs reference", reference_errors, reference_checks),
     ):
         if checked:
-            print(f"Greedy token parity {label}: {'FAILED' if errors else 'OK'}", flush=True)
+            print(f"Greedy token parity {label}: {'FAILED' if errors else 'OK'} ({checked - len(errors)}/{checked})", flush=True)
             for error in errors:
                 print(f"  {error}", flush=True)
     if args.require_stable:

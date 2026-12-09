@@ -1,5 +1,6 @@
 import http.client
 import json
+import os
 import sys
 import threading
 import unittest
@@ -7,6 +8,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from chat_runner import chat_engine_env
 from web_chat import CONTEXT, ROOT, Chat, ChatError, ChatHandler, Engine, LocalTokenizer
 
 
@@ -33,8 +35,11 @@ class ToyTokenizer:
 
 
 class FakeEngine:
-    def __init__(self, reply=None):
+    def __init__(self, reply=None, *, context=CONTEXT):
         self.reply = reply
+        self.context = context
+        self.qsa = context > 2048
+        self.kv_host_available = context <= CONTEXT
         self.calls = []
         self.loaded = False
         self.kv_host = None
@@ -72,6 +77,20 @@ class ContextTests(unittest.TestCase):
         self.assertGreaterEqual(plan.max_new_tokens, 192)
         self.assertEqual(len(plan.tokens) + plan.max_new_tokens, CONTEXT)
 
+    def test_expanded_plan_retains_long_messages_and_complete_turns(self):
+        engine = FakeEngine([ord("a"), 248046], context=32768)
+        chat = Chat(self.tokenizer, engine)
+        data = {"message": "x" * 25000, "history": [["old" * 4000, "omitted"], ["kept" * 1500, "ok"]]}
+        plan, _ = chat.plan(data)
+        self.assertEqual((plan.context, plan.dropped_turns), (32768, 1))
+        self.assertEqual(len(plan.tokens) + plan.max_new_tokens, 32768)
+        self.assertIn("kept", self.tokenizer.decode(plan.tokens))
+        reply = chat.generate(data)
+        self.assertEqual((reply["plan"]["context"], reply["finish"]), (32768, "stop"))
+        with self.assertRaises(ChatError) as exc:
+            chat.plan({"message": "x" * 32768})
+        self.assertGreater(exc.exception.info["prompt_tokens"], 32768)
+
     def test_never_skips_a_newer_pair_to_include_older_one(self):
         plan, _ = self.chat.plan({"message": "next", "history": [["old", "ok"], ["new" * 150, "yes"]]})
         self.assertEqual(plan.dropped_turns, 2)
@@ -91,7 +110,7 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(plan.dropped_turns, 1)
         self.assertIn("known fact", self.tokenizer.decode(plan.tokens))
         with self.assertRaises(ChatError):
-            self.chat.plan({"message": "next", "memory": "x" * 65})
+            self.chat.plan({"message": "next", "memory": "x" * 1025})
 
     def test_exact_assistant_prefix_uses_original_ids(self):
         data = {"message": "next", "history": [["small", "ok"]]}
@@ -175,6 +194,17 @@ class ContextTests(unittest.TestCase):
 
 
 class EngineTests(unittest.TestCase):
+    def test_fast_chat_gpu_preset_respects_explicit_overrides(self):
+        with patch.dict(os.environ, {"QWEN4_E8_FUSE_DOWN_FWHT": "0"}, clear=True):
+            env = chat_engine_env()
+        self.assertEqual(env, {
+            "QWEN4_Q8_TILED": "all", "QWEN4_E8_FAST": "all", "QWEN4_Q8_DN_PACK": "1",
+            "QWEN4_E8_DOWN_TILE": "1", "QWEN4_Q8_PACK": "all", "QWEN4_E8_GATE_UP_TILE": "1",
+            "QWEN4_E8_FUSE_DOWN_FWHT": "0",
+        })
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(chat_engine_env()["QWEN4_E8_FUSE_DOWN_FWHT"], "1")
+
     @patch("web_chat.subprocess.Popen")
     @patch("web_chat.another_engine", return_value=True)
     def test_external_engine_is_never_replaced(self, _check, popen):
@@ -189,11 +219,13 @@ class EngineTests(unittest.TestCase):
     @patch("web_chat.another_engine", return_value=False)
     def test_lazy_jsonl_and_unload(self, _check):
         engine = Engine(Path("qwen4_e8_engine.exe"), ROOT)
+        self.assertEqual(engine.context, CONTEXT)
+        self.assertNotIn("--max-seq", engine.command)
         stub = (
             "import json, sys\n"
             "for line in sys.stdin:\n"
             "    req = json.loads(line)\n"
-            "    assert req['speculation'] == 'auto' and req['mtp_depth'] == 1\n"
+            "    assert req['speculation'] == 'adaptive' and 'mtp_depth' not in req\n"
             "    print(json.dumps({'generated_tokens': [req['max_new_tokens']]}), flush=True)\n"
         )
         engine.command = [sys.executable, "-u", "-c", stub]
@@ -208,6 +240,58 @@ class EngineTests(unittest.TestCase):
             engine.unload()
         self.assertEqual(proc.poll(), 0)
         self.assertEqual(engine.status(), "idle")
+
+    @patch("web_chat.another_engine", return_value=False)
+    def test_qsa_flags_and_window_confirmation_on_first_and_final_reply(self, _check):
+        engine = Engine(Path("qwen4_e8_engine.exe"), ROOT, max_seq=131072, qsa=True, ram_budget_mb=1600)
+        stub = (
+            "import json, sys\n"
+            "assert sys.argv[1:] == ['--max-seq', '131072', '--qsa', '--ram-budget-mb', '1600']\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    limit = 131072 if len(req['tokens']) == 1 else 32768\n"
+            "    print(json.dumps({'event': 'tokens', 'tokens': [25], 'max_seq': 131072}), flush=True)\n"
+            "    print(json.dumps({'generated_tokens': [25], 'max_seq': limit, 'kv_location': 'gpu+host',"
+            " 'qsa': {'max_seq': limit}}), flush=True)\n"
+        )
+        engine.command = [sys.executable, "-u", "-c", stub, *engine.command[4:]]
+        updates = []
+        try:
+            with self.assertRaises(ChatError):
+                engine.generate([1], 2, kv_host=True)
+            self.assertIsNone(engine.proc)
+            self.assertEqual(engine.generate([1], 2, on_tokens=updates.append)["max_seq"], 131072)
+            self.assertEqual(updates, [[25]])
+            with self.assertRaises(ChatError) as exc:
+                engine.generate([1, 2], 2, on_tokens=updates.append)
+            self.assertEqual(exc.exception.status, 502)
+            self.assertIsNone(engine.proc)
+        finally:
+            engine.unload()
+
+    @patch("web_chat.another_engine", return_value=False)
+    def test_legacy_stream_cannot_silently_accept_expanded_window(self, _check):
+        engine = Engine(Path("qwen4_e8_engine.exe"), ROOT, max_seq=1024)
+        self.assertEqual(engine.command[-2:], ["--max-seq", "1024"])
+        engine.command = [sys.executable, "-u", "-c",
+                          "import sys; sys.stdin.readline(); print('{\"event\":\"tokens\",\"tokens\":[25]}')"]
+        updates = []
+        try:
+            with self.assertRaises(ChatError) as exc:
+                engine.generate([1], 2, on_tokens=updates.append)
+            self.assertEqual(exc.exception.status, 502)
+            self.assertFalse(updates)
+            self.assertIsNone(engine.proc)
+        finally:
+            engine.unload()
+
+    def test_context_options_reject_unsupported_combinations(self):
+        exe = Path("qwen4_e8_engine.exe")
+        self.assertEqual(Engine(exe, ROOT, qsa=True).context, 32768)
+        for opts in ({"max_seq": 2049}, {"max_seq": 2048, "qsa": True}, {"max_seq": 131073, "qsa": True},
+                     {"ram_budget_mb": 2048}, {"qsa": True, "ram_budget_mb": 0}):
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                Engine(exe, ROOT, **opts)
 
     @patch("web_chat.another_engine", return_value=False)
     def test_engine_stream_and_cache_mode_switch(self, _check):
@@ -239,6 +323,29 @@ class EngineTests(unittest.TestCase):
 
 
 class HttpTests(unittest.TestCase):
+    def test_status_and_plan_report_expanded_window_without_starting_engine(self):
+        engine = FakeEngine(context=32768)
+        with ThreadingHTTPServer(("127.0.0.1", 0), ChatHandler) as server:
+            server.chat = Chat(ToyTokenizer(), engine)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            try:
+                conn.request("GET", "/api/status")
+                status = json.loads(conn.getresponse().read())
+                self.assertEqual((status["state"], status["context"], status["qsa"], status["kv_host_available"]),
+                                 ("idle", 32768, True, False))
+                conn.request("POST", "/api/plan", json.dumps({"message": "x" * 3076}), {"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                plan = json.loads(resp.read())
+                self.assertEqual((resp.status, plan["context"]), (200, 32768))
+                self.assertGreater(plan["prompt_tokens"], 3072)
+                self.assertFalse(engine.calls)
+            finally:
+                conn.close()
+                server.shutdown()
+                thread.join()
+
     def test_loopback_and_protocol(self):
         engine = FakeEngine([ord("o"), ord("k"), 248046])
         with ThreadingHTTPServer(("127.0.0.1", 0), ChatHandler) as server:
@@ -304,6 +411,43 @@ class HttpTests(unittest.TestCase):
                 self.assertEqual((done["event"], done["reply"]["answer"], done["reply"]["finish"]), ("done", "ok", "stop"))
             finally:
                 release.set()
+                conn.close()
+                server.shutdown()
+                thread.join()
+
+    def test_configure_endpoint_and_reasoning_efforts(self):
+        class ConfigurableEngine(FakeEngine):
+            def __init__(self):
+                super().__init__()
+                self.model_dir = ROOT / "out_qwen4_e8"
+                self.model_name = "out_qwen4_e8"
+                self.configured = []
+
+            def configure(self, *, model_dir=None, context=None):
+                self.configured.append((model_dir, context))
+                if context is not None:
+                    self.context = int(context)
+                    self.qsa = self.context > 2048
+                if model_dir is not None:
+                    self.model_name = Path(model_dir).name
+                return {"context": self.context, "qsa": self.qsa, "model": self.model_name}
+
+        engine = ConfigurableEngine()
+        chat = Chat(ToyTokenizer(), engine)
+        for effort in ("off", "low", "high", "xhigh"):
+            plan, _ = chat.plan({"message": "hi", "reasoning_effort": effort})
+            self.assertEqual(plan.reasoning_effort, effort)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), ChatHandler) as server:
+            server.chat = chat
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            try:
+                conn.request("POST", "/api/configure", '{"context":32768}', {"Content-Type": "application/json"})
+                resp = json.loads(conn.getresponse().read())
+                self.assertEqual((resp["context"], resp["qsa"]), (32768, True))
+            finally:
                 conn.close()
                 server.shutdown()
                 thread.join()

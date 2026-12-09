@@ -4,7 +4,7 @@ use serde::Serialize;
 
 pub(super) const TARGET_LAYERS: usize = 40;
 const EXPERTS: usize = 256;
-const TOP_K: usize = 8;
+pub(super) const TOP_K: usize = 8;
 pub(super) const ROUTE_WORDS: usize = TOP_K * MAX_BATCH;
 const TARGET_WORDS: usize = ROUTE_WORDS * TARGET_LAYERS;
 type Payload = [u64; EXPERTS];

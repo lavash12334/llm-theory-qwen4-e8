@@ -9,12 +9,31 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import List, Optional
 
 from encoding_qwen4 import Qwen4ChatEncoder, parse_assistant_response_ids
+
+
+DEFAULT_CHAT_SPECULATION = "adaptive"
+CHAT_SPECULATION_MODES = ("adaptive", "auto", "off", "ngram", "mtp")
+FAST_CHAT_KERNELS = {
+    "QWEN4_Q8_TILED": "all",
+    "QWEN4_E8_FAST": "all",
+    "QWEN4_Q8_DN_PACK": "1",
+    "QWEN4_E8_DOWN_TILE": "1",
+    "QWEN4_Q8_PACK": "all",
+    "QWEN4_E8_GATE_UP_TILE": "1",
+    "QWEN4_E8_FUSE_DOWN_FWHT": "1",
+}
+
+
+def chat_engine_env():
+    """Default GPU chat preset; explicit environment settings take precedence."""
+    return {**FAST_CHAT_KERNELS, **os.environ}
 
 
 class HFTokenizerAdapter:
@@ -69,11 +88,15 @@ def main():
     parser.add_argument("--system", default="You are a helpful assistant.", help="System prompt")
     parser.add_argument("--prompt", default=None, help="Single prompt (if omitted, runs interactive chat)")
     parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--max-seq", type=int, help="Engine window, including the answer (default: 512)")
     parser.add_argument("--reasoning", choices=["xhigh", "high", "low", "off"], default="off")
-    parser.add_argument("--speculation", choices=["auto", "off", "ngram", "mtp"], default="auto")
+    parser.add_argument("--speculation", choices=CHAT_SPECULATION_MODES, default=DEFAULT_CHAT_SPECULATION,
+                        help="Draft policy (default: %(default)s)")
     parser.add_argument("--dump-awq-calib", default=None, help="Path to save real AWQ act_rms JSON")
     parser.add_argument("--render-only", action="store_true", help="Only render chat template string/tokens")
     args = parser.parse_args()
+    if args.max_seq is not None and (args.dump_awq_calib or args.render_only):
+        parser.error("--max-seq is only for chat generation")
 
     if args.render_only:
         # Тест рендера чат-шаблона без загрузки токенайзера/движка
@@ -97,6 +120,8 @@ def main():
 
     engine_bin = resolve_engine(args.engine)
     cmd = [engine_bin, "--model-dir", args.model_dir, "--serve"]
+    if args.max_seq is not None:
+        cmd[1:1] = ["--max-seq", str(args.max_seq)]
     if args.speculation in ("off", "ngram"):
         cmd.append("--no-mtp")
     if args.dump_awq_calib:
@@ -108,6 +133,7 @@ def main():
         stdout=subprocess.PIPE,
         text=True,
         encoding="utf-8",
+        env=None if args.dump_awq_calib else chat_engine_env(),
     )
 
     history = [{"role": "system", "content": args.system}]

@@ -31,19 +31,36 @@ High-density quantization and Vulkan/RDNA2 inference engine for **Qwen4-35B-A3B 
 
 ### Local web chat
 
-From the repository root, with the weights and a release engine already built:
+From the repository root, with the weights (`out_qwen4_e8` or `out_qwen4_e8_uncensored`) and a release engine already built, double-click **`start_chat.bat`** or run:
 
 ```powershell
-.\.venv\Scripts\python.exe .\web_chat.py
+.\.venv\Scripts\python.exe .\web_chat.py --qsa --max-seq 32768 --ram-budget-mb 4096
 ```
 
-Open [127.0.0.1:8765](http://127.0.0.1:8765/). Use `--engine` to select a specific executable, and `--port` if that port is already taken. The first message loads the model. Enter `exit` in an existing console chat first. **Выгрузить модель** releases the web chat's GPU memory without clearing the browser transcript. No assets, prompts or answers are sent to a service.
+Open [127.0.0.1:8765](http://127.0.0.1:8765/). Use `--engine` to select a specific executable, `--model-dir` to pick a model directory, and `--port` if `8765` is taken. The first message loads the model (or click **Выгрузить модель** to release GPU memory without clearing the chat). Model (`out_qwen4_e8` / `out_qwen4_e8_uncensored`) and context window (`512` / `32k` / `128k`) can be switched directly in the sidebar. No data is sent to any external service.
 
-The engine's **512-token window includes both input and output**. The reply can use all remaining space. The chat drops oldest complete turns from the model's input, not from the transcript, and shows the actual token counts. **Продолжить** appends to a clipped reply. If the full prefix doesn't fit, it continues from the tail; that is not the same as extending the context window. Short pinned facts are included even when history is dropped.
+Both `web_chat.py` and `chat_runner.py` default to `adaptive` speculation (up to 2 GPU MTP drafts, always target-verified) and the fast RDNA2 GPU preset (`QWEN4_Q8_TILED=all`, `QWEN4_E8_FAST=all`, `QWEN4_Q8_DN_PACK=1`, `QWEN4_Q8_PACK=all`, `QWEN4_E8_GATE_UP_TILE=1`, `QWEN4_E8_DOWN_TILE=1`, `QWEN4_E8_FUSE_DOWN_FWHT=1`).
 
-Build the current engine for live output: the web chat displays confirmed tokens as they arrive and shows time to first token (including model loading on a cold start). **Рассуждения Qwen** (off by default) requests `reasoning_effort="low"` and shows the model's reasoning separately. It shares the same 512-token window with the answer.
+The context selector switches between the **512-token** FP32 baseline (`43.67 tok/s` on RX 6800) and **32k / 128k** QSA sparse paged RAM KV-cache (`28–34.5 tok/s` decode, 2,051-row GPU pool + lazy RAM pages). Older complete turns are dropped automatically when the window fills; **Закреплённые факты** (up to `1024` tokens) stay pinned in context. **Рассуждения Qwen** supports `off`, `low`, `high`, and `xhigh` (the native `Qwen4ChatEncoder` template does not define a `medium` tier).
 
-**KV-кэш в ОЗУ** is experimental and off by default. It requests a host-visible Vulkan allocation for the attention cache (about 22 MiB with MTP); weights and DeltaNet state stay on the GPU path. This does not increase the context window. Unload the model before changing the setting.
+### Opt-in expanded context
+
+Use a separate build to preserve the verified 512-token release. Check for existing inference processes and the live web chat, and do not start a second engine.
+
+```powershell
+$build = Join-Path $env:TEMP 'opencode\qwen4-paged-kv-local'
+cargo build --release --offline --locked --manifest-path .\qwen4_e8_engine\Cargo.toml --target-dir $build
+if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+.\.venv\Scripts\python.exe -c "from bench_mtp import preflight; preflight(print)"
+if ($LASTEXITCODE -ne 0) { throw 'GPU isolation not confirmed' }
+.\.venv\Scripts\python.exe .\chat_runner.py --engine (Join-Path $build 'release\qwen4_e8_engine.exe') --max-seq 2048
+```
+
+Use the same `--max-seq 2048` flag with `web_chat.py`, or pass `--serve --max-seq 2048` directly to the engine. At 512 or below the engine keeps the FP32 cache; 513–2048 uses dense attention over 64-token paged Q8_0. Fully committed pages are backed by process RAM while the active prefix stays on the GPU (23.375 MiB at 2048 with MTP). This is not GPU eviction. The final JSONL reply reports `paged_kv` metrics. Quantization can change greedy IDs relative to FP32.
+
+For experimental sparse QSA in the web chat, pass `--qsa --max-seq 32768 --ram-budget-mb 4096` with the isolated `--engine`. Direct JSONL clients can pass the same flags with `--serve`. `--qsa` defaults to 32,768, accepts 2049–131,072 as configuration values, and uses lazy RAM pages with a shared 2,051-row GPU pool. It uploads only selected misses; it does not read the full cold KV cache over PCIe. The final JSONL `qsa` report includes page and transfer counters. The server checks the reported window on the first streamed token and final reply; archived default binaries still work without the new flags.
+
+Neither expanded mode combines with `--kv-host`; QSA also excludes decode profiling. The 32k/128k settings are not a claim of model validation at those lengths; see [HANDOFF.md](HANDOFF.md) for the tested context and throughput.
 
 ## Quick Start
 

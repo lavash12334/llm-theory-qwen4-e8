@@ -151,8 +151,6 @@ fn get_micro_scale_q(slab: u32, ms_off: u32, m: u32, g: u32, n_groups: u32) -> f
 }
 
 const BATCH_STRIDE: u32 = 128000u;
-const OFF_E8_PAIR_ROUTES: u32 = 1560592u;
-override E8_PAIR_ROUTES: bool = false;
 var<workgroup> smem: array<f32, 2048>;
 
 // wid.x = expert/vector index, wid.y = batch index (0..bs-1)
@@ -167,21 +165,6 @@ fn fwht_batch(
     let bx = b_off + op.x_off + wid.x * k;
     let by = b_off + op.x_rot_off + wid.x * k;
     let inv_sqrt_k = inverseSqrt(f32(k));
-
-    // Specialization only used for the single gate input at B=2. Each slot
-    // records its matching slot in the other position, or 8 for no match.
-    if (E8_PAIR_ROUTES && tid < 8u) {
-        let choice = top8_idx[op.top8_idx_off + wid.y * 8u + tid];
-        let other = op.top8_idx_off + (1u - wid.y) * 8u;
-        var peer = 8u;
-        for (var slot = 0u; slot < 8u; slot += 1u) {
-            if (top8_idx[other + slot] == choice) {
-                peer = slot;
-                break;
-            }
-        }
-        state[OFF_E8_PAIR_ROUTES + wid.y * 8u + tid] = f32(peer);
-    }
 
     for (var i = tid; i < k; i += 256u) {
         smem[i] = state[bx + i] * bitcast<f32>(expert_aux[op.signs_off + i]);
@@ -265,6 +248,31 @@ fn high_dot(c: u32, a: vec4<f32>, b: vec4<f32>, xsum: f32) -> f32 {
          + f32(q4)*b.x + f32(q5)*b.y + f32(q6)*b.z + f32(q7)*b.w + h * xsum;
 }
 
+fn med_dot(c: u32, a: vec4<f32>, b: vec4<f32>, xsum: f32) -> f32 {
+    var v = c & 0x3FFFFu;
+    var q0: u32; var q1: u32; var q2: u32; var q3: u32;
+    var q4: u32; var q5: u32; var q6: u32;
+    var q7_hi: u32;
+    if (E8_MED_LUT) {
+        let digits = lookup_med_digits(v);
+        q0 = digits & 7u; q1 = (digits >> 3u) & 7u;
+        q2 = (digits >> 6u) & 7u; q3 = (digits >> 9u) & 7u;
+        q4 = (digits >> 12u) & 7u; q5 = (digits >> 15u) & 7u;
+        q6 = (digits >> 18u) & 7u; q7_hi = digits >> 21u;
+    } else {
+        v = divmod5(v, &q0); v = divmod5(v, &q1);
+        v = divmod5(v, &q2); v = divmod5(v, &q3);
+        v = divmod5(v, &q4); v = divmod5(v, &q5);
+        q7_hi = divmod5(v, &q6);
+    }
+    let q7 = (q7_hi << 1u) | ((q0 ^ q1 ^ q2 ^ q3 ^ q4 ^ q5 ^ q6) & 1u);
+    let h = f32((c >> 18u) & 1u) * 0.5 - 2.0;
+    let bdot = f32(q0)*a.x + f32(q1)*a.y + f32(q2)*a.z + f32(q3)*a.w
+             + f32(q4)*b.x + f32(q5)*b.y + f32(q6)*b.z + f32(q7)*b.w + h * xsum;
+    let sub_mult = select(1.0, op.sub_gain_low, ((c >> 19u) & 1u) == 1u);
+    return bdot * sub_mult;
+}
+
 fn add_expert_csr(em: ExpertGpuMeta, m: u32, x_base: u32, dense: f32) -> f32 {
     let slab = em.slab_idx;
     var total = dense;
@@ -333,35 +341,13 @@ fn eval_expert_row(em: ExpertGpuMeta, m: u32, tid: u32, sg_size: u32, x_base: u3
             var dot_pair: f32 = 0.0;
             for (var sub = 0u; sub < 2u; sub += 1u) {
                 let c = select(c0, c1, sub == 1u);
-                var v = c & 0x3FFFFu;
-                var q0: u32; var q1: u32; var q2: u32; var q3: u32;
-                var q4: u32; var q5: u32; var q6: u32;
-                var q7_hi: u32;
-                if (E8_MED_LUT) {
-                    let digits = lookup_med_digits(v);
-                    q0 = digits & 7u; q1 = (digits >> 3u) & 7u;
-                    q2 = (digits >> 6u) & 7u; q3 = (digits >> 9u) & 7u;
-                    q4 = (digits >> 12u) & 7u; q5 = (digits >> 15u) & 7u;
-                    q6 = (digits >> 18u) & 7u; q7_hi = digits >> 21u;
-                } else {
-                    v = divmod5(v, &q0); v = divmod5(v, &q1);
-                    v = divmod5(v, &q2); v = divmod5(v, &q3);
-                    v = divmod5(v, &q4); v = divmod5(v, &q5);
-                    q7_hi = divmod5(v, &q6);
-                }
-                let q7 = (q7_hi << 1u) | ((q0 ^ q1 ^ q2 ^ q3 ^ q4 ^ q5 ^ q6) & 1u);
-                let h = f32((c >> 18u) & 1u) * 0.5 - 2.0;
-                let sub_mult = select(1.0, op.sub_gain_low, ((c >> 19u) & 1u) == 1u);
-
                 let x0 = xr_base + (pr * 2u + sub) * 8u;
                 let v0 = state[x0 + 0u]; let v1 = state[x0 + 1u];
                 let v2 = state[x0 + 2u]; let v3 = state[x0 + 3u];
                 let v4 = state[x0 + 4u]; let v5 = state[x0 + 5u];
                 let v6 = state[x0 + 6u]; let v7 = state[x0 + 7u];
                 let xsum = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;
-                let bdot = f32(q0)*v0 + f32(q1)*v1 + f32(q2)*v2 + f32(q3)*v3
-                         + f32(q4)*v4 + f32(q5)*v5 + f32(q6)*v6 + f32(q7)*v7 + h * xsum;
-                dot_pair += bdot * sub_mult;
+                dot_pair += med_dot(c, vec4(v0, v1, v2, v3), vec4(v4, v5, v6, v7), xsum);
             }
             acc += dot_pair * get_micro_scale_q(slab, em.ms_off, m, pr >> 1u, n_groups) * row_scale;
         }
@@ -416,141 +402,107 @@ fn e8_moe_down_8(
     }
 }
 
-// Direct-slab B=2 experiment. Share packed weight loads and decoding for a
-// common expert. Per-token dots and CSR still follow the scalar FP32 order.
-struct PairCode {
+var<workgroup> red4: array<vec4<f32>, 64>;
+
+fn reduce_expert_tile(acc: vec4<f32>, tid: u32) {
+    // Each component follows the original 64-lane reduction tree.
+    red4[tid] = acc;
+    workgroupBarrier();
+    if (tid < 32u) { red4[tid] += red4[tid + 32u]; }
+    workgroupBarrier();
+    if (tid < 16u) { red4[tid] += red4[tid + 16u]; }
+    workgroupBarrier();
+    if (tid < 8u) { red4[tid] += red4[tid + 8u]; }
+    workgroupBarrier();
+    if (tid < 4u) { red4[tid] += red4[tid + 4u]; }
+    workgroupBarrier();
+    if (tid < 2u) { red4[tid] += red4[tid + 2u]; }
+    workgroupBarrier();
+}
+
+struct E8Input {
     a: vec4<f32>,
     b: vec4<f32>,
-    bias: f32,
-    gain: f32,
+    sum: f32,
 };
 
-fn pair_code(c: u32) -> PairCode {
-    var digits = c & 0x7FFFFFu;
-    var bias = f32((c >> 23u) & 1u) * 0.5 - 4.0;
-    var gain = 1.0;
-    if (E8_QUANT_MODE == 2u) {
-        digits = lookup_med_digits(c & 0x3FFFFu);
-        bias = f32((c >> 18u) & 1u) * 0.5 - 2.0;
-        gain = select(1.0, op.sub_gain_low, ((c >> 19u) & 1u) == 1u);
-    }
-    let q0 = digits & 7u;
-    let q1 = (digits >> 3u) & 7u;
-    let q2 = (digits >> 6u) & 7u;
-    let q3 = (digits >> 9u) & 7u;
-    let q4 = (digits >> 12u) & 7u;
-    let q5 = (digits >> 15u) & 7u;
-    let q6 = (digits >> 18u) & 7u;
-    let q7 = ((digits >> 21u) << 1u) | ((q0 ^ q1 ^ q2 ^ q3 ^ q4 ^ q5 ^ q6) & 1u);
-    return PairCode(vec4(f32(q0), f32(q1), f32(q2), f32(q3)),
-                    vec4(f32(q4), f32(q5), f32(q6), f32(q7)), bias, gain);
+fn load_gate_input(x: u32) -> E8Input {
+    let a = vec4(state[x], state[x + 1u], state[x + 2u], state[x + 3u]);
+    let b = vec4(state[x + 4u], state[x + 5u], state[x + 6u], state[x + 7u]);
+    return E8Input(a, b, a.x + a.y + a.z + a.w + b.x + b.y + b.z + b.w);
 }
 
-fn pair_rotated_dot(w: PairCode, x: u32) -> f32 {
-    let v0 = state[x];      let v1 = state[x + 1u];
-    let v2 = state[x + 2u]; let v3 = state[x + 3u];
-    let v4 = state[x + 4u]; let v5 = state[x + 5u];
-    let v6 = state[x + 6u]; let v7 = state[x + 7u];
-    let xsum = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;
-    return w.a.x * v0 + w.a.y * v1 + w.a.z * v2 + w.a.w * v3
-         + w.b.x * v4 + w.b.y * v5 + w.b.z * v6 + w.b.w * v7 + w.bias * xsum;
+fn high_gate_term(em: ExpertGpuMeta, m: u32, block: u32, x: E8Input) -> f32 {
+    let c = read_u24(em.slab_idx, em.e8_off + (m * 256u + block) * 3u);
+    let micro = get_micro_scale_q(em.slab_idx, em.ms_off, m, block >> 1u, 128u);
+    return high_dot(c, x.a, x.b, x.sum) * micro;
 }
 
-var<workgroup> pair_red: array<vec2<f32>, 64>;
-
-fn eval_pair_dense(em: ExpertGpuMeta, m: u32, tid: u32, xr0: u32, xr1: u32) -> f32 {
-    let slab = em.slab_idx;
-    let row_scale = f16_to_f32(read_u16(slab, em.rs_off + m * 2u)) / 64.0;
-    var acc = vec2<f32>(0.0);
-    if (E8_QUANT_MODE == 1u) {
-        let n_blocks = op.k_cols >> 3u;
-        let n_groups = op.k_cols >> 4u;
-        let row = em.e8_off + m * n_blocks * 3u;
-        for (var b = tid; b < n_blocks; b += 64u) {
-            let w = pair_code(read_u24(slab, row + b * 3u));
-            let x = b * 8u;
-            let dots = vec2(pair_rotated_dot(w, xr0 + x), pair_rotated_dot(w, xr1 + x));
-            acc += dots * get_micro_scale_q(slab, em.ms_off, m, b >> 1u, n_groups) * row_scale;
-        }
-    } else {
-        let n_pairs = op.k_cols >> 4u;
-        let n_groups = op.k_cols >> 5u;
-        let row = em.e8_off + m * n_pairs * 5u;
-        for (var pr = tid; pr < n_pairs; pr += 64u) {
-            let base = row + pr * 5u;
-            let lo32 = read_u32_unaligned(slab, base);
-            let b4 = read_u8(slab, base + 4u);
-            let c0 = lo32 & 0xFFFFFu;
-            let c1 = (lo32 >> 20u) | (b4 << 12u);
-            var dots = vec2<f32>(0.0);
-            for (var sub = 0u; sub < 2u; sub += 1u) {
-                let w = pair_code(select(c0, c1, sub == 1u));
-                let x = (pr * 2u + sub) * 8u;
-                dots += vec2(pair_rotated_dot(w, xr0 + x), pair_rotated_dot(w, xr1 + x)) * w.gain;
-            }
-            acc += dots * get_micro_scale_q(slab, em.ms_off, m, pr >> 1u, n_groups) * row_scale;
-        }
-    }
-
-    pair_red[tid] = acc;
-    workgroupBarrier();
-    for (var s = 32u; s >= 2u; s >>= 1u) {
-        if (tid < s) { pair_red[tid] += pair_red[tid + s]; }
-        workgroupBarrier();
-    }
-    if (tid < 2u) { return pair_red[0u][tid] + pair_red[1u][tid]; }
-    return 0.0;
+fn med_gate_term(em: ExpertGpuMeta, m: u32, pair: u32, x0: E8Input, x1: E8Input) -> f32 {
+    let off = em.e8_off + (m * 128u + pair) * 5u;
+    let lo32 = read_u32_unaligned(em.slab_idx, off);
+    let c0 = lo32 & 0xFFFFFu;
+    let c1 = (lo32 >> 20u) | (read_u8(em.slab_idx, off + 4u) << 12u);
+    var dot_pair = 0.0;
+    dot_pair += med_dot(c0, x0.a, x0.b, x0.sum);
+    dot_pair += med_dot(c1, x1.a, x1.b, x1.sum);
+    return dot_pair * get_micro_scale_q(em.slab_idx, em.ms_off, m, pair >> 1u, 64u);
 }
 
-override E8_PAIR_DOWN: bool = false;
-var<workgroup> e8_peer_slot: u32;
-
-fn pair_input_base(b: u32, e: u32) -> u32 {
-    return b * BATCH_STRIDE + select(0u, e * op.k_cols, E8_PAIR_DOWN);
-}
-
-fn write_pair_slot(b: u32, e: u32, row: u32, val: f32) {
-    let base = b * BATCH_STRIDE;
-    if (E8_PAIR_DOWN) {
-        state[base + op.y_off + 2048u + e * op.m_rows + row] = state[base + op.top8_w_off + e] * val;
-    } else {
-        state[base + op.y_off + e * op.m_rows + row] = val;
-    }
-}
-
+// Direct HIGH/MED gate/up, k=2048 and m divisible by four. Each lane
+// visits the same blocks/pairs as the scalar kernel and shares their input.
 @compute @workgroup_size(64, 1, 1)
-fn e8_moe_pair_8(
+fn e8_moe_gate_up_tile4(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(subgroup_size) sg_size: u32,
 ) {
-    let m = wid.x;
-    let e = wid.y;
-    let b = wid.z;
-    let tid = lid.x;
-    if (tid == 0u) { e8_peer_slot = u32(state[OFF_E8_PAIR_ROUTES + b * 8u + e]); }
-    let peer = workgroupUniformLoad(&e8_peer_slot);
-    if (b == 1u && peer < 8u) { return; } // The lane-0 workgroup writes both slots.
-
-    let em = expert_metas[op.tensor_base + top8_idx[op.top8_idx_off + b * 8u + e]];
-    let base = pair_input_base(b, e);
-    if (peer < 8u) {
-        let peer_base = pair_input_base(1u, peer);
-        let dense = eval_pair_dense(em, m, tid, base + op.x_rot_off, peer_base + op.x_rot_off);
-        if (tid < 2u) {
-            let x = select(base, peer_base, tid == 1u) + op.x_off;
-            // One scalar CSR stream per token; the original accumulation and
-            // top-8 slot order are unchanged.
-            let val = add_expert_csr(em, m, x, dense);
-            write_pair_slot(tid, select(e, peer, tid == 1u), m, val);
-        }
-    } else {
-        let val = eval_expert_row(em, m, tid, sg_size, base + op.x_off, base + op.x_rot_off);
-        if (tid == 0u) { write_pair_slot(b, e, m, val); }
-    }
+    gate_up_tile4(wid, lid.x);
 }
 
-var<workgroup> red4: array<vec4<f32>, 64>;
+fn gate_up_tile4(wid: vec3<u32>, tid: u32) {
+    let m0 = wid.x * 4u;
+    let b_off = wid.z * BATCH_STRIDE;
+    let eidx = top8_idx[op.top8_idx_off + wid.z * 8u + wid.y];
+    let em = expert_metas[op.tensor_base + eidx];
+    let scale_off = em.rs_off + m0 * 2u;
+    let row_scale = vec4(
+        f16_to_f32(read_u16(em.slab_idx, scale_off)),
+        f16_to_f32(read_u16(em.slab_idx, scale_off + 2u)),
+        f16_to_f32(read_u16(em.slab_idx, scale_off + 4u)),
+        f16_to_f32(read_u16(em.slab_idx, scale_off + 6u)),
+    ) / 64.0;
+    let xr = b_off + op.x_rot_off;
+    var acc = vec4<f32>(0.0);
+    if (E8_QUANT_MODE == 1u) {
+        for (var block = tid; block < 256u; block += 64u) {
+            let x = load_gate_input(xr + block * 8u);
+            acc += vec4(
+                high_gate_term(em, m0, block, x),
+                high_gate_term(em, m0 + 1u, block, x),
+                high_gate_term(em, m0 + 2u, block, x),
+                high_gate_term(em, m0 + 3u, block, x),
+            ) * row_scale;
+        }
+    } else {
+        for (var pair = tid; pair < 128u; pair += 64u) {
+            let x0 = load_gate_input(xr + pair * 16u);
+            let x1 = load_gate_input(xr + pair * 16u + 8u);
+            acc += vec4(
+                med_gate_term(em, m0, pair, x0, x1),
+                med_gate_term(em, m0 + 1u, pair, x0, x1),
+                med_gate_term(em, m0 + 2u, pair, x0, x1),
+                med_gate_term(em, m0 + 3u, pair, x0, x1),
+            ) * row_scale;
+        }
+    }
+    reduce_expert_tile(acc, tid);
+    if (tid < 4u) {
+        let m = m0 + tid;
+        let dense = red4[0u][tid] + red4[1u][tid];
+        let val = add_expert_csr(em, m, b_off + op.x_off, dense);
+        state[b_off + op.y_off + wid.y * op.m_rows + m] = val;
+    }
+}
 
 fn high_down_term(em: ExpertGpuMeta, m: u32, block: u32, a: vec4<f32>, b: vec4<f32>, xsum: f32) -> f32 {
     let slab = em.slab_idx;
@@ -567,10 +519,13 @@ fn e8_moe_down_high_tile4(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
+    down_high_tile4(wid, lid.x);
+}
+
+fn down_high_tile4(wid: vec3<u32>, tid: u32) {
     let m0 = wid.x * 4u;
     let e = wid.y;
     let b = wid.z;
-    let tid = lid.x;
     let b_off = b * BATCH_STRIDE;
     let eidx = top8_idx[b * 8u + op.top8_idx_off + e];
     let em = expert_metas[op.tensor_base + eidx];
@@ -578,24 +533,12 @@ fn e8_moe_down_high_tile4(
     let a = vec4(state[x0], state[x0 + 1u], state[x0 + 2u], state[x0 + 3u]);
     let v = vec4(state[x0 + 4u], state[x0 + 5u], state[x0 + 6u], state[x0 + 7u]);
     let xsum = a.x + a.y + a.z + a.w + v.x + v.y + v.z + v.w;
-    red4[tid] = vec4(
+    reduce_expert_tile(vec4(
         high_down_term(em, m0, tid, a, v, xsum),
         high_down_term(em, m0 + 1u, tid, a, v, xsum),
         high_down_term(em, m0 + 2u, tid, a, v, xsum),
         high_down_term(em, m0 + 3u, tid, a, v, xsum),
-    );
-    // Each vector component follows the original 64-lane reduction tree.
-    workgroupBarrier();
-    if (tid < 32u) { red4[tid] += red4[tid + 32u]; }
-    workgroupBarrier();
-    if (tid < 16u) { red4[tid] += red4[tid + 16u]; }
-    workgroupBarrier();
-    if (tid < 8u) { red4[tid] += red4[tid + 8u]; }
-    workgroupBarrier();
-    if (tid < 4u) { red4[tid] += red4[tid + 4u]; }
-    workgroupBarrier();
-    if (tid < 2u) { red4[tid] += red4[tid + 2u]; }
-    workgroupBarrier();
+    ), tid);
 
     if (tid < 4u) {
         let m = m0 + tid;

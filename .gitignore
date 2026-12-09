@@ -17,8 +17,19 @@ _stream_cache/
 _test_out/
 out_qwen4_e8/
 out_qwen4_e8_awq/
+out_qwen4_e8_uncensored/
+_abliteration/
+*.gguf
+*.zip
 .cache/
 
-# Calibration dumps & local logs
+# Calibration dumps, secrets, local R&D notes & logs
 awq_calib.json
 *.log
+agentrouter_rotator.py
+buddy_mcp.py
+night_watchdog.py
+govno.md
+Новый текстовый документ.txt
+NEON_thinks.md
+SOL_HANDOFF.md

@@ -3,9 +3,10 @@ import { copyButton, markdown } from './markdown.js';
 const $ = (id) => document.getElementById(id);
 const message = $('message');
 const memory = $('memory');
-const reserve = $('reserve');
-const thinking = $('thinking');
-const kvHost = $('kv-host');
+const modelSelect = $('model-select');
+const contextSelect = $('context-select');
+const reasoningEffort = $('reasoning-effort');
+const effortPills = Array.from(document.querySelectorAll('.effort-pill'));
 const scrollArea = $('scroll-area');
 const conversation = $('conversation');
 const storeKey = 'qwen-local-chat-v1';
@@ -21,7 +22,9 @@ const finishes = {
   answer_limit: 'Достигнут предел длины одной реплики',
 };
 let state = 'unknown';
-let context = 512;
+let context = null;
+let qsa = false;
+let bodyLimit = 512 * 1024; // HTTP payload bytes, not tokens.
 let pending = null;
 let unloading = false;
 let previewRevision = 0;
@@ -39,15 +42,26 @@ function readStore() {
 const saved = readStore();
 const turns = Array.isArray(saved.turns) ? saved.turns.filter((t) => t?.reply?.plan && typeof t.question === 'string' && typeof t.reply.answer === 'string') : [];
 memory.value = typeof saved.memory === 'string' ? saved.memory : '';
-reserve.value = ['96', '192', '288'].includes(saved.reserve) ? saved.reserve : '192';
-thinking.checked = saved.thinking === true;
-kvHost.checked = saved.kvHost === true;
+const validEfforts = ['off', 'low', 'high', 'xhigh'];
+const initialEffort = validEfforts.includes(saved.reasoningEffort)
+  ? saved.reasoningEffort
+  : (typeof saved.thinking === 'boolean' ? (saved.thinking ? 'low' : 'off') : 'low');
+
+function applyEffort(value) {
+  const effort = validEfforts.includes(value) ? value : 'low';
+  reasoningEffort.value = effort;
+  for (const pill of effortPills) {
+    pill.classList.toggle('is-active', pill.dataset.effort === effort);
+  }
+}
+
+applyEffort(initialEffort);
 if (memory.value) $('memory-panel').open = true;
 
 function save() {
   try {
-    localStorage.setItem(storeKey, JSON.stringify({ turns, memory: memory.value, reserve: reserve.value,
-      thinking: thinking.checked, kvHost: kvHost.checked }));
+    localStorage.setItem(storeKey, JSON.stringify({ turns, memory: memory.value,
+      reasoningEffort: reasoningEffort.value, thinking: reasoningEffort.value !== 'off' }));
   } catch {
     // Chat still works in memory if browser storage is unavailable or full.
   }
@@ -113,11 +127,10 @@ function syncControls() {
   $('send').disabled = busy || !message.value.trim();
   $('unload').disabled = busy || state !== 'ready';
   $('new-chat').disabled = busy;
-  thinking.disabled = busy;
-  kvHost.disabled = busy || !['idle', 'external'].includes(state);
-  $('kv-hint').textContent = state === 'ready'
-    ? 'Для смены режима сначала выгрузи модель.'
-    : 'Эксперимент: переносит около 22 МиБ, не увеличивает окно. На длинных запросах может замедлить ответ.';
+  reasoningEffort.disabled = busy;
+  modelSelect.disabled = busy || modelSelect.options.length <= 1;
+  contextSelect.disabled = busy;
+  for (const pill of effortPills) pill.disabled = busy;
   message.readOnly = busy;
 }
 
@@ -129,16 +142,40 @@ function setStatus(next) {
   syncControls();
 }
 
+function setContext(value) {
+  if (!Number.isInteger(value) || value <= 0) return;
+  context = value;
+  $('window-size').textContent = number.format(value);
+  $('budget-meter').max = value;
+}
+
 async function refreshStatus() {
   const revision = ++statusRevision;
   try {
     const status = await api('status');
     if (revision !== statusRevision) return;
-    context = status.context;
-    if (typeof status.kv_host === 'boolean') kvHost.checked = status.kv_host;
-    $('window-size').textContent = context;
-    $('budget-meter').max = context;
+    setContext(status.context);
+    qsa = status.qsa === true;
+    $('qsa-badge').hidden = !qsa;
+    $('qsa-pill').hidden = !qsa;
+    if (Array.isArray(status.models)) {
+      const current = status.model || '';
+      const opts = status.models.map((m) => `<option value="${m.id}">${m.label}</option>`).join('');
+      if (modelSelect.dataset.sig !== opts) {
+        modelSelect.innerHTML = opts;
+        modelSelect.dataset.sig = opts;
+      }
+      if (current) modelSelect.value = current;
+      const picked = status.models.find((m) => m.id === current);
+      if (picked) $('active-model-name').textContent = picked.id.includes('uncensored') ? 'Qwen4-35B-A3B · Uncensored' : 'Qwen4-35B-A3B';
+    }
+    if (status.context && [...contextSelect.options].some((o) => Number(o.value) === status.context)) {
+      contextSelect.value = String(status.context);
+    }
+    if (Number.isInteger(status.text_limit)) message.maxLength = status.text_limit;
+    if (Number.isInteger(status.body_limit)) bodyLimit = status.body_limit;
     setStatus(status.state);
+    if (!pending && !message.value.trim()) showBudget(turns.at(-1)?.reply.plan);
   } catch {
     if (revision === statusRevision) setStatus('unavailable');
   }
@@ -155,33 +192,38 @@ function showBudget(plan, draft = false) {
   $('budget-meter').value = plan?.prompt_tokens ?? 0;
   $('input-count').textContent = plan?.prompt_tokens ?? '—';
   $('answer-count').textContent = plan?.max_new_tokens ?? '—';
-  $('budget-caption').textContent = draft ? 'Следующий запрос' : plan ? 'Последний запрос' : 'Общее окно для запроса и ответа';
   const notes = [];
   if (plan?.dropped_turns) notes.push(`Вне контекста: ${pluralTurns(plan.dropped_turns)}. Они видны в чате.`);
-  if (plan && plan.max_new_tokens < plan.reserve) notes.push('Сам запрос оставляет меньше места, чем выбрано в резерве.');
   const extra = $('budget-extra');
   extra.textContent = notes.join(' ');
   extra.hidden = !notes.length;
-  $('inline-budget').textContent = plan ? `${plan.prompt_tokens} вход · до ${plan.max_new_tokens} ответ` : `Локально · окно ${context} токенов`;
+  $('inline-budget').textContent = plan ? `${plan.prompt_tokens} вх · до ${plan.max_new_tokens} отв`
+    : context ? `Окно ${number.format(context)} ток.` : 'Окно —';
 }
 
 function makePayload(question, continuing = false) {
   const end = turns.length - Number(continuing);
   const history = [];
-  let bytes = 0;
+  const effort = continuing
+    ? (turns.at(-1).reply.reasoning_effort || (turns.at(-1).reply.thinking ? 'low' : 'off'))
+    : reasoningEffort.value;
+  const data = { message: question, memory: memory.value, reserve: 192, history,
+    continue_ids: continuing ? turns.at(-1).reply.answer_ids : [],
+    reasoning_effort: effort,
+    thinking: effort !== 'off',
+    kv_host: false };
+  let bytes = utf8.encode(JSON.stringify(data)).length;
+  const limit = bodyLimit;
   for (let i = end - 1; i >= Math.max(0, end - 32); i--) {
     const previous = turns[i];
-    if (previous.reply.answer.length > 24000) break; // Can't fit this complete pair.
+    if (previous.reply.answer.length > message.maxLength || previous.question.length > message.maxLength) break;
     const pair = [previous.question, previous.reply.answer];
-    bytes += utf8.encode(JSON.stringify(pair)).length;
-    if (bytes > 120000) break;
+    bytes += utf8.encode(JSON.stringify(pair)).length + Number(history.length > 0);
+    if (bytes > limit) break;
     history.unshift(pair);
   }
   return {
-    data: { message: question, memory: memory.value, reserve: Number(reserve.value), history,
-      continue_ids: continuing ? turns.at(-1).reply.answer_ids : [],
-      thinking: continuing ? turns.at(-1).reply.thinking === true : thinking.checked,
-      kv_host: kvHost.checked },
+    data,
     omitted: end - history.length,
   };
 }
@@ -203,7 +245,10 @@ function preview() {
     const { data, omitted } = makePayload(question);
     try {
       const plan = await api('plan', data);
-      if (revision === previewRevision) showBudget(planWithOffset(plan, omitted), true);
+      if (revision === previewRevision) {
+        setContext(plan.context);
+        showBudget(planWithOffset(plan, omitted), true);
+      }
     } catch (cause) {
       if (revision !== previewRevision) return;
       const count = cause.info?.prompt_tokens;
@@ -275,12 +320,11 @@ function renderTurn(question, reply, last, omitted, waiting) {
   if (omitted) turn.append(node('p', 'Не вошёл в последний запрос', 'history-tag'));
 
   const assistant = node('div', undefined, 'assistant-message');
-  const logo = document.createElement('img');
-  logo.src = '/icon.svg';
-  logo.alt = '';
+  const avatar = node('div', 'Q', 'assistant-avatar');
+  avatar.setAttribute('aria-hidden', 'true');
   const body = node('div');
-  body.append(node('p', 'Qwen', 'assistant-name'));
-  assistant.append(logo, body);
+  body.append(node('p', 'Qwen4', 'assistant-name'));
+  assistant.append(avatar, body);
   turn.append(assistant);
 
   if (waiting) {
@@ -346,6 +390,7 @@ async function run(question, continuing = false) {
     const start = performance.now();
     const reply = await streamChat(data, (event) => updateLive(event, start));
     reply.ttft_ms = pending.ttft;
+    setContext(reply.plan.context);
     reply.plan = planWithOffset(reply.plan, omitted);
     if (continuing) {
       turns.at(-1).reply = reply;
@@ -379,8 +424,39 @@ message.addEventListener('keydown', (event) => {
   }
 });
 message.addEventListener('input', () => { error(); syncControls(); preview(); });
-for (const setting of [reserve, memory, thinking]) setting.addEventListener('input', () => { save(); error(); preview(); });
-kvHost.addEventListener('input', () => { save(); error(); });
+for (const setting of [memory, reasoningEffort]) {
+  setting.addEventListener('input', () => {
+    if (setting === reasoningEffort) applyEffort(reasoningEffort.value);
+    save(); error(); preview();
+  });
+}
+for (const pill of effortPills) {
+  pill.addEventListener('click', () => {
+    if (pill.disabled) return;
+    applyEffort(pill.dataset.effort);
+    save(); error(); preview();
+  });
+}
+async function reconfigureEngine(payload) {
+  error();
+  unloading = true;
+  setStatus('unloading');
+  try {
+    const res = await api('configure', payload);
+    setContext(res.context);
+    qsa = res.qsa === true;
+    $('qsa-badge').hidden = !qsa;
+    $('qsa-pill').hidden = !qsa;
+  } catch (cause) {
+    error(cause.info ? cause.message : 'Не удалось изменить параметры движка.');
+  } finally {
+    unloading = false;
+    await refreshStatus();
+    preview();
+  }
+}
+modelSelect.addEventListener('change', () => reconfigureEngine({ model: modelSelect.value }));
+contextSelect.addEventListener('change', () => reconfigureEngine({ context: Number(contextSelect.value) }));
 
 for (const button of document.querySelectorAll('.starter')) {
   button.addEventListener('click', () => {

@@ -16,16 +16,20 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from chat_runner import resolve_engine
+from chat_runner import CHAT_SPECULATION_MODES, DEFAULT_CHAT_SPECULATION, chat_engine_env, resolve_engine
 from encoding_qwen4 import Qwen4ChatEncoder, THINK_O, THINK_C, TOOL_CALL_O
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "web_chat"
-CONTEXT = 512  # MAX_SEQ in qwen4_e8_engine
+CONTEXT = 512  # Default and legacy JSONL fallback.
+DENSE_MAX_CONTEXT = 2048
+QSA_DEFAULT_CONTEXT = 32768
+QSA_MAX_CONTEXT = 131072
 STOP_IDS = frozenset((248044, 248046))
 RESERVES = (96, 192, 288)
 DEFAULT_RESERVE = 192
-MEMORY_TOKENS = 64
+REASONING_EFFORTS = ("off", "low", "high", "xhigh")
+MEMORY_TOKENS = 1024
 HISTORY_LIMIT = 32
 ANSWER_LIMIT = 16_384
 TEXT_LIMIT = 24_000
@@ -62,17 +66,20 @@ class LocalTokenizer:
 class PromptPlan:
     tokens: list[int]
     max_new_tokens: int
+    context: int
     dropped_turns: int
     reserve: int
     rolled_tokens: int = 0
     shortened_question: bool = False
     thinking: bool = False
+    reasoning_effort: str = "off"
 
     def public(self) -> dict:
         return {
-            "prompt_tokens": len(self.tokens), "max_new_tokens": self.max_new_tokens,
+            "prompt_tokens": len(self.tokens), "max_new_tokens": self.max_new_tokens, "context": self.context,
             "dropped_turns": self.dropped_turns, "reserve": self.reserve,
             "rolled_tokens": self.rolled_tokens, "shortened_question": self.shortened_question,
+            "reasoning_effort": self.reasoning_effort,
         }
 
 
@@ -96,8 +103,17 @@ class Chat:
             self.tok.tokenize_segment(tag, allow_special=True)[0] for tag in (THINK_O, THINK_C, TOOL_CALL_O)
         )
 
+    @property
+    def text_limit(self):
+        return max(TEXT_LIMIT, self.engine.context * 8)
+
+    @property
+    def body_limit(self):
+        return max(MAX_BODY, self.engine.context * 16)
+
     def plan(self, data: dict) -> tuple[PromptPlan, list[int]]:
-        question = read_text(data.get("message"), "сообщение")
+        context = self.engine.context
+        question = read_text(data.get("message"), "сообщение", self.text_limit)
         if not question.strip():
             raise ChatError("Напиши сообщение перед отправкой.")
         memory = read_text(data.get("memory", ""), "закреплённые факты", 2000).strip()
@@ -110,6 +126,14 @@ class Chat:
         thinking = data.get("thinking", False)
         if type(thinking) is not bool:
             raise ChatError("Некорректный режим рассуждений.")
+        raw_effort = data.get("reasoning_effort")
+        if raw_effort is not None:
+            if not isinstance(raw_effort, str) or raw_effort not in REASONING_EFFORTS:
+                raise ChatError("Некорректная степень рассуждений.")
+            effort = raw_effort
+            thinking = effort != "off"
+        else:
+            effort = "low" if thinking else "off"
 
         history = data.get("history", [])
         if not isinstance(history, list) or len(history) > HISTORY_LIMIT:
@@ -119,8 +143,8 @@ class Chat:
             if not isinstance(pair, list) or len(pair) != 2:
                 raise ChatError("История должна содержать пары вопрос–ответ.")
             pairs.append([
-                {"role": "user", "content": read_text(pair[0], "прошлый вопрос")},
-                {"role": "assistant", "content": read_text(pair[1], "прошлый ответ")},
+                {"role": "user", "content": read_text(pair[0], "прошлый вопрос", self.text_limit)},
+                {"role": "assistant", "content": read_text(pair[1], "прошлый ответ", self.text_limit)},
             ])
 
         prior = data.get("continue_ids", [])
@@ -134,11 +158,11 @@ class Chat:
             system += "\n\nФакты, которые нужно помнить:\n" + memory
         first = {"role": "system", "content": system}
         last = {"role": "user", "content": question}
-        opts = {"add_generation_prompt": True, "reasoning_effort": "low" if thinking else "off"}
+        opts = {"add_generation_prompt": True, "reasoning_effort": effort}
         base = self.encoder.render_tokens([first, last], **opts)
-        if not prior and len(base) >= CONTEXT:
+        if not prior and len(base) >= context:
             raise ChatError(
-                f"Даже без истории запрос занимает {len(base)} из {CONTEXT} токенов. Сократи его, чтобы осталось место для ответа.",
+                f"Даже без истории запрос занимает {len(base)} из {context} токенов. Сократи его, чтобы осталось место для ответа.",
                 prompt_tokens=len(base),
             )
 
@@ -147,13 +171,13 @@ class Chat:
         suffix = prior
         rolled_tokens = 0
         shortened_question = False
-        if prior and CONTEXT - len(base) - len(prior) < 32:
-            tail_budget = CONTEXT - reserve - len(base)
+        if prior and context - len(base) - len(prior) < 32:
+            tail_budget = context - reserve - len(base)
             min_tail = min(48, len(prior))
             if tail_budget < min_tail:
                 segments = self.encoder.encode([first, last], **opts)
                 parts = [(s.tag, self.tok.tokenize_segment(s.text, allow_special=s.allow_special)) for s in segments]
-                limit = CONTEXT - reserve - min_tail - sum(len(ids) for tag, ids in parts if tag != "user/content")
+                limit = context - reserve - min_tail - sum(len(ids) for tag, ids in parts if tag != "user/content")
                 marker = self.tok.tokenize_segment("\n[…]\n")
                 if limit <= len(marker):
                     raise ChatError("Не хватает места для продолжения. Уменьши резерв или закреплённые факты.")
@@ -165,7 +189,7 @@ class Chat:
                         ids = ids[:left] + marker + (ids[-right:] if right else [])
                     base.extend(ids)
                 shortened_question = True
-                tail_budget = CONTEXT - reserve - len(base)
+                tail_budget = context - reserve - len(base)
             suffix = prior[-tail_budget:]
             rolled_tokens = len(prior) - len(suffix)
             if thinking and self.think_close in prior[:rolled_tokens] and self.think_close not in suffix:
@@ -176,7 +200,7 @@ class Chat:
 
         prompt = base + suffix
         cutoff = len(pairs)
-        effective_reserve = min(reserve, CONTEXT - len(prompt))
+        effective_reserve = min(reserve, context - len(prompt))
         if not shortened_question:
             # Add the newest complete pairs first. Never drop only half a turn
             # or skip over a newer turn to squeeze an earlier one in.
@@ -184,12 +208,12 @@ class Chat:
             for pair in reversed(pairs):
                 messages[0:0] = pair
                 candidate = self.encoder.render_tokens([first, *messages], **opts) + suffix
-                if len(candidate) + effective_reserve > CONTEXT:
+                if len(candidate) + effective_reserve > context:
                     break
                 prompt = candidate
                 cutoff -= 1
-        budget = min(CONTEXT - len(prompt), ANSWER_LIMIT - len(prior))
-        return PromptPlan(prompt, budget, cutoff, reserve, rolled_tokens, shortened_question, thinking), prior
+        budget = min(context - len(prompt), ANSWER_LIMIT - len(prior))
+        return PromptPlan(prompt, budget, context, cutoff, reserve, rolled_tokens, shortened_question, thinking, effort), prior
 
     def _reply_parts(self, ids: list[int], thinking: bool) -> tuple[str, str, bool]:
         # Thinking mode already prefills <think>. Only actual control IDs,
@@ -257,7 +281,7 @@ class Chat:
             finish = "stop"
         elif len(answer_ids) >= ANSWER_LIMIT:
             finish = "answer_limit"
-        elif len(plan.tokens) + len(generated) == CONTEXT:
+        elif len(plan.tokens) + len(generated) == plan.context:
             finish = "context"
         else:
             finish = "length"
@@ -265,7 +289,7 @@ class Chat:
         ms = decode.get("ms", 0)
         return {
             "answer": answer, "answer_ids": answer_ids if finish in ("context", "length") else [],
-            "reasoning": reasoning, "thinking": plan.thinking, "thinking_open": open_think,
+            "reasoning": reasoning, "thinking": plan.thinking, "reasoning_effort": plan.reasoning_effort, "thinking_open": open_think,
             "finish": finish, "generated_tokens": len(generated), "elapsed_ms": reply.get("elapsed_ms"),
             # Same definition as bench_decode.py: omit prefill and its first token.
             "decode_tps": (len(generated) - 1) * 1000 / ms if ms > 0 and len(generated) > 1 else None,
@@ -291,16 +315,75 @@ def another_engine(executable: Path) -> bool:
         raise ChatError("Не удалось проверить, свободна ли видеокарта. Движок не запущен.", 503) from exc
 
 
+def discover_models(current: Path | None) -> list[dict]:
+    found = []
+    seen = set()
+    candidates = ([current] if current is not None else []) + sorted(ROOT.glob("out_qwen4_e8*"))
+    for p in candidates:
+        if p is None:
+            continue
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        if rp in seen or not (rp / "qwen4_e8.index.json").is_file():
+            continue
+        seen.add(rp)
+        label = "Uncensored (E8)" if "uncensored" in rp.name.lower() else ("AWQ (E8)" if "awq" in rp.name.lower() else "Base (E8)")
+        found.append({"id": rp.name, "label": f"{label} · {rp.name}", "path": rp})
+    return found
+
+
 class Engine:
-    def __init__(self, executable: Path, model_dir: Path):
+    def __init__(self, executable: Path, model_dir: Path, *, speculation=DEFAULT_CHAT_SPECULATION,
+                 max_seq=None, qsa=False, ram_budget_mb=None):
         self.executable = executable
-        self.command = [str(executable), "--model-dir", str(model_dir), "--serve"]
+        self.speculation = speculation
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
         self.replies: queue.Queue | None = None
         self.reader: threading.Thread | None = None
         self.phase = None
         self.kv_host: bool | None = None
+        self._apply_config(model_dir, max_seq=max_seq, qsa=qsa, ram_budget_mb=ram_budget_mb)
+
+    def _apply_config(self, model_dir: Path, *, max_seq=None, qsa=False, ram_budget_mb=None):
+        low, high = (DENSE_MAX_CONTEXT + 1, QSA_MAX_CONTEXT) if qsa else (1, DENSE_MAX_CONTEXT)
+        context = (QSA_DEFAULT_CONTEXT if qsa else CONTEXT) if max_seq is None else max_seq
+        if not low <= context <= high:
+            raise ValueError(f"--max-seq must be in {low}..={high}" + ("; use --qsa above 2048" if not qsa else ""))
+        if ram_budget_mb is not None and (not qsa or ram_budget_mb <= 0):
+            raise ValueError("--ram-budget-mb needs --qsa and a positive MiB count")
+        self.model_dir = model_dir
+        self.model_name = model_dir.name
+        self.context = context
+        self.qsa = qsa
+        self.ram_budget_mb = ram_budget_mb
+        self.kv_host_available = self.context <= CONTEXT
+        self.command = [str(self.executable), "--model-dir", str(model_dir), "--serve"]
+        if self.context != CONTEXT:
+            self.command += ["--max-seq", str(self.context)]
+        if qsa:
+            self.command += ["--qsa"]
+        if ram_budget_mb is not None:
+            self.command += ["--ram-budget-mb", str(ram_budget_mb)]
+
+    def configure(self, *, model_dir: Path | None = None, context: int | None = None):
+        if not self.lock.acquire(blocking=False):
+            raise ChatError("Дождись завершения ответа, чтобы изменить настройки движка.", 409)
+        try:
+            self.phase = "unloading"
+            self._stop()
+            new_model = model_dir if model_dir is not None else self.model_dir
+            new_ctx = context if context is not None else self.context
+            new_qsa = new_ctx > DENSE_MAX_CONTEXT
+            new_budget = (self.ram_budget_mb or 4096) if new_qsa else None
+            self._apply_config(new_model, max_seq=new_ctx, qsa=new_qsa, ram_budget_mb=new_budget)
+        except ValueError as exc:
+            raise ChatError(str(exc), 422) from exc
+        finally:
+            self.phase = None
+            self.lock.release()
 
     def status(self) -> str:
         if self.phase:
@@ -337,7 +420,15 @@ class Engine:
             reader.join()
         proc.stdout.close()
 
+    def _confirm_context(self, reply):
+        actual = reply.get("max_seq", CONTEXT)
+        if type(actual) is not int or actual != self.context:
+            self._stop()
+            raise ChatError(f"Движок не подтвердил окно в {self.context} токенов. Проверь выбранный бинарник и параметры запуска.", 502)
+
     def generate(self, tokens: list[int], max_new_tokens: int, *, kv_host=False, on_tokens=None) -> dict:
+        if kv_host and not self.kv_host_available:
+            raise ChatError("Режим FP32 KV в ОЗУ недоступен для расширенного окна.")
         if not self.lock.acquire(blocking=False):
             raise ChatError("Qwen уже выполняет запрос. Дождись ответа и попробуй ещё раз.", 409)
         try:
@@ -350,6 +441,7 @@ class Engine:
                 self.proc = subprocess.Popen(
                     command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=ROOT,
                     text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    env=chat_engine_env(),
                 )
                 self.kv_host = kv_host
                 self.replies = queue.Queue()
@@ -357,18 +449,28 @@ class Engine:
                 self.reader.start()
             elif self.kv_host != kv_host:
                 raise ChatError("Сначала выгрузи модель, чтобы сменить размещение KV-кэша.", 409)
-            request = {"tokens": tokens, "max_new_tokens": max_new_tokens, "speculation": "auto", "mtp_depth": 1}
+            request = {"tokens": tokens, "max_new_tokens": max_new_tokens, "speculation": self.speculation}
             if on_tokens is not None:
                 request["stream"] = True
             self.proc.stdin.write(json.dumps(request) + "\n")
             self.proc.stdin.flush()
+            first = True
+            # QSA prefill can take minutes before the first token is emitted.
+            first_timeout = max(180, 60 + len(tokens) / 16) if self.qsa else 180
             while True:
-                line = self.replies.get(timeout=180)
+                line = self.replies.get(timeout=first_timeout if first else 180)
                 reply = json.loads(line) if line else None
                 if not isinstance(reply, dict) or "error" in reply:
                     if isinstance(reply, dict):
                         print(f"[web chat] Engine error: {reply['error']}", file=sys.stderr)
+                        if self.qsa and isinstance(reply["error"], str) and reply["error"].startswith("QSA "):
+                            raise ChatError(reply["error"])
                     raise ValueError("Invalid engine reply")
+                if first or reply.get("event") != "tokens" or "max_seq" in reply:
+                    # An expanded stream must confirm the window before any
+                    # tokens reach the browser, and again in the final reply.
+                    self._confirm_context(reply)
+                first = False
                 if reply.get("event") == "tokens" and on_tokens is not None:
                     self.phase = "running"
                     on_tokens(reply.get("tokens"))
@@ -376,6 +478,12 @@ class Engine:
                 if kv_host and reply.get("kv_location") != "host":
                     self._stop()
                     raise ChatError("Эта сборка движка не подтвердила режим KV в ОЗУ. Отключи его или обнови движок.", 502)
+                backend = "qsa" if self.qsa else "paged_kv" if self.context > CONTEXT else None
+                details = reply.get(backend) if backend else None
+                if backend and (reply.get("kv_location") != "gpu+host" or not isinstance(details, dict)
+                                or details.get("max_seq") != self.context):
+                    self._stop()
+                    raise ChatError("Движок не подтвердил выбранный режим расширенного KV-кэша.", 502)
                 return reply
         except (OSError, ValueError, queue.Empty) as exc:
             self._stop()
@@ -474,8 +582,13 @@ class ChatHandler(BaseHTTPRequestHandler):
         try:
             self._check_local()
             if self.path == "/api/status":
-                engine = self.server.chat.engine
-                self._json(200, {"state": engine.status(), "context": CONTEXT, "kv_host": engine.kv_host})
+                chat = self.server.chat
+                engine = chat.engine
+                models = [{"id": m["id"], "label": m["label"]} for m in discover_models(getattr(engine, "model_dir", None))]
+                self._json(200, {"state": engine.status(), "context": engine.context, "kv_host": engine.kv_host,
+                                 "kv_host_available": engine.kv_host_available, "qsa": engine.qsa,
+                                 "model": getattr(engine, "model_name", ""), "models": models,
+                                 "text_limit": chat.text_limit, "body_limit": chat.body_limit})
             elif self.path in self.static:
                 name, mime = self.static[self.path]
                 self._send(200, (ASSETS / name).read_bytes(), mime)
@@ -487,7 +600,7 @@ class ChatHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self._check_local()
-            if self.path not in ("/api/plan", "/api/chat", "/api/chat/stream", "/api/unload"):
+            if self.path not in ("/api/plan", "/api/chat", "/api/chat/stream", "/api/unload", "/api/configure"):
                 raise ChatError("Страница не найдена.", 404)
             if self.headers.get_content_type() != "application/json":
                 raise ChatError("Ожидается запрос JSON.", 415)
@@ -495,7 +608,8 @@ class ChatHandler(BaseHTTPRequestHandler):
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 raise ChatError("Некорректный размер запроса.", 400) from None
-            if not 0 < length <= MAX_BODY:
+            chat = self.server.chat
+            if not 0 < length <= chat.body_limit:
                 raise ChatError("Запрос слишком большой. Сократи сообщение или начни новый чат.", 413)
             try:
                 data = json.loads(self.rfile.read(length))
@@ -503,10 +617,24 @@ class ChatHandler(BaseHTTPRequestHandler):
                 raise ChatError("Некорректный запрос JSON.", 400) from None
             if not isinstance(data, dict):
                 raise ChatError("Ожидается объект JSON.", 400)
-            chat = self.server.chat
             if self.path == "/api/unload":
                 chat.engine.unload()
                 value = {"state": chat.engine.status()}
+            elif self.path == "/api/configure":
+                new_model = None
+                if "model" in data:
+                    models = {m["id"]: m["path"] for m in discover_models(chat.engine.model_dir)}
+                    if data["model"] not in models:
+                        raise ChatError("Указанная модель не найдена.", 422)
+                    new_model = models[data["model"]]
+                new_ctx = None
+                if "context" in data:
+                    c = data["context"]
+                    if type(c) is not int or c not in (512, 2048, 32768, 131072):
+                        raise ChatError("Неподдерживаемый размер контекста.", 422)
+                    new_ctx = c
+                chat.engine.configure(model_dir=new_model, context=new_ctx)
+                value = {"state": chat.engine.status(), "context": chat.engine.context, "qsa": chat.engine.qsa, "model": chat.engine.model_name}
             elif self.path == "/api/plan":
                 plan, _ = chat.plan(data)
                 value = plan.public()
@@ -536,8 +664,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--engine", help="Path to the qwen4_e8_engine binary")
+    parser.add_argument("--speculation", choices=CHAT_SPECULATION_MODES, default=DEFAULT_CHAT_SPECULATION,
+                        help="Draft policy (default: %(default)s)")
     parser.add_argument("--model-dir", type=Path, default=ROOT / "out_qwen4_e8")
     parser.add_argument("--tokenizer", type=Path, default=ROOT / "tokenizer.json", help="Local tokenizer.json or its directory")
+    parser.add_argument("--max-seq", type=int, help="Prompt + reply window (default: 512, or 32768 with --qsa)")
+    parser.add_argument("--qsa", action="store_true", help="Opt into experimental sparse attention and RAM-backed Q8_0 KV")
+    parser.add_argument("--ram-budget-mb", type=int, help="QSA RAM page budget in MiB (engine default: 4096)")
     args = parser.parse_args()
     binary = Path(resolve_engine(args.engine)).resolve()
     weights = args.model_dir.resolve()
@@ -545,7 +678,12 @@ def main():
     for path in (binary, weights / "qwen4_e8.index.json", tokenizer):
         if not path.is_file():
             parser.error(f"File not found: {path}")
-    serve(Chat(LocalTokenizer(tokenizer), Engine(binary, weights)), args.port)
+    try:
+        engine = Engine(binary, weights, speculation=args.speculation, max_seq=args.max_seq,
+                        qsa=args.qsa, ram_budget_mb=args.ram_budget_mb)
+    except ValueError as exc:
+        parser.error(str(exc))
+    serve(Chat(LocalTokenizer(tokenizer), engine), args.port)
 
 
 if __name__ == "__main__":
