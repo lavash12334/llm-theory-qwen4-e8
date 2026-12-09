@@ -1,5 +1,4 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
 set HF_HUB_OFFLINE=1
 set TRANSFORMERS_OFFLINE=1
@@ -11,7 +10,7 @@ if not defined PY_EXE (
   if not errorlevel 1 set "PY_EXE=python"
 )
 if not defined PY_EXE (
-  echo [!] Python не найден. Установи Python 3.11+ и зависимости: pip install -r requirements.txt
+  echo [!] Python not found. Install Python 3.11+ and run: pip install -r requirements.txt
   pause
   exit /b 1
 )
@@ -20,7 +19,7 @@ set "ENGINE_EXE="
 if exist ".\qwen4_e8_engine.exe" set "ENGINE_EXE=.\qwen4_e8_engine.exe"
 if not defined ENGINE_EXE if exist ".\qwen4_e8_engine\target\release\qwen4_e8_engine.exe" set "ENGINE_EXE=.\qwen4_e8_engine\target\release\qwen4_e8_engine.exe"
 if not defined ENGINE_EXE (
-  echo [!] Не найден qwen4_e8_engine.exe
+  echo [!] qwen4_e8_engine.exe not found.
   pause
   exit /b 1
 )
@@ -35,16 +34,16 @@ if not defined MODEL_DIR (
 )
 
 if not defined MODEL_DIR (
-  echo [!] Не найдена папка с весами ^(out_qwen4_e8 или out_qwen4_e8_uncensored^).
-  echo     Положи готовые веса ^(qwen4_e8.bin, qwen4_e8.index.json, mtp_e8.bin^) и engram_table.bin рядом,
-  echo     либо сконвертируй их с Hugging Face командой:
+  echo [!] Model weights folder not found ^(out_qwen4_e8 or out_qwen4_e8_uncensored^).
+  echo     Place qwen4_e8.bin, qwen4_e8.index.json, mtp_e8.bin and engram_table.bin here,
+  echo     or convert from Hugging Face:
   echo     %PY_EXE% convert_qwen4_e8.py --stream-hf Qwen/Qwen4-35B-A3B --out-dir ./out_qwen4_e8 --sigma-thresh 3.8 --sub-gain 0.60 --dl-workers 8 --resume
   pause
   exit /b 1
 )
 
-echo Запуск: %ENGINE_EXE%
-echo Модель: %MODEL_DIR%
+echo Engine: %ENGINE_EXE%
+echo Model:  %MODEL_DIR%
 start "" "http://127.0.0.1:8765"
 "%PY_EXE%" .\web_chat.py --engine "%ENGINE_EXE%" --model-dir "%MODEL_DIR%" --qsa --max-seq 32768 --ram-budget-mb 4096
 pause
