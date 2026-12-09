@@ -41,6 +41,7 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; }
+html, body { height: 100%; overflow: hidden; }
 body { margin: 0; -webkit-font-smoothing: antialiased; background: var(--bg-page); color: var(--text); }
 [hidden] { display: none !important; }
 button, textarea, select { font: inherit; }
@@ -66,7 +67,7 @@ button:disabled { cursor: default; }
   .scroll-area::-webkit-scrollbar-thumb, .sidebar::-webkit-scrollbar-thumb, .code-block pre::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 4px; }
 }
 
-.workspace { display: grid; grid-template-columns: 272px minmax(0, 1fr); height: 100dvh; background: var(--bg-page); }
+.workspace { display: grid; grid-template-columns: 272px minmax(0, 1fr); height: 100dvh; overflow: hidden; background: var(--bg-page); }
 
 /* ==================== Sidebar ==================== */
 .sidebar {
@@ -76,7 +77,11 @@ button:disabled { cursor: default; }
   flex-direction: column;
   gap: 16px;
   padding: 14px 16px;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 .brand { display: flex; align-items: center; gap: 10px; padding: 2px 0 12px; border-bottom: 1px solid var(--hairline); }
 .brand-badge {
@@ -173,10 +178,14 @@ button:disabled { cursor: default; }
 .budget-extra { margin: 10px 0 0; border-top: 1px solid var(--hairline); padding-top: 8px; color: var(--warn); }
 
 .field-label { display: block; margin: 14px 0 6px; color: var(--text-secondary); font-weight: 500; font-size: 12px; }
-.select-wrap { position: relative; }
+.select-wrap { position: relative; min-width: 0; }
 .select-wrap select {
   appearance: none;
   width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   line-height: 1.4;
   padding: 7px 26px 7px 10px;
   border: 1px solid var(--hairline);
@@ -251,7 +260,7 @@ button:disabled { cursor: default; }
 .unload:not(:disabled):hover { background: rgba(229, 72, 77, 0.12); color: var(--danger); }
 
 /* ==================== Main & Topbar ==================== */
-.main { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; background: var(--bg-page); }
+.main { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; min-height: 0; height: 100%; overflow: hidden; background: var(--bg-page); }
 .topbar {
   display: flex;
   align-items: center;
@@ -291,7 +300,7 @@ button:disabled { cursor: default; }
 [data-state="ready"] .status-dot { background: var(--ok); box-shadow: 0 0 8px rgba(76, 195, 138, 0.55); }
 
 /* ==================== Welcome Screen ==================== */
-.scroll-area { overflow: auto; overscroll-behavior: contain; }
+.scroll-area { min-height: 0; height: 100%; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
 .content-width { width: min(100% - 48px, 840px); margin-inline: auto; }
 .welcome {
   display: flex;
