@@ -639,3 +639,57 @@ Decode исключает первый токен префилла и включ
 | `q4/stdout.log` | `71d0c6ac4429ff0dcfd7b8355e13728f02f99fda4c76eac22b8aae0adb832b2d` |
 
 Установка: `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $u 'promote.ps1') -CandidateSha256 $sha`. Скрипт сверил тесты, хеш исходников и хеши бинарников, проверил PID/HTTP до замены, атомарно заменил `.exe` и подтвердил SHA256 после неё. Postflight `2026-12-09T17:01:48.2466656+04:00`: **0** `qwen4_e8_engine*`, `HTTP=000`, `curl=7`, конвертер не активен. Журнал `promotion.log`. Финальная сверка в `17:02:36.3206972+04:00` подтвердила хеш релиза, пустой список PID, тот же HTTP-статус и `git diff --check`. Изменения в `main` (`57c5523`) локальны, без commit/push.
+
+## 11. V3: QSA-префилл B=16 (09.12.2026)
+
+**Текущий локальный релиз:** `C:\LLM_theory\qwen4_e8_engine\target\release\qwen4_e8_engine.exe`. Установлен только после прохождения GPU-smoke и сверки с V2 (§10).
+
+- Только QSA-префилл без головы и снимков состояния использует `B≤16`; Q8/FP16-проекции по-прежнему работают плитками до четырёх позиций. Последняя порция с полной головой, верификация и откат остаются на `B≤4`. Заполнение MTP-кэша при префилле тоже бывает широким; генерация одного MTP-драфта остаётся однопозиционной.
+- В sparse GQA порядок уже готовых позиций меняется, только когда оценка экономии промахов выигрывает у консервативной нижней границы для хронологического порядка. Карта слотов несёт исходный номер позиции; набор каузальных строк и порядок суммирования каждой позиции не меняются. Несколько dispatch делят переиспользуемый хостовый staging **4 МиБ**; горячий пул не вырос (**2051 строка на пул**). Считывание ID из одной плитки индекса теперь одним копированием. Лимиты QSA, форматы и admission из §10 не менялись.
+- Удалены экспериментальные `QWEN4_Q8_VERIFY_ROWS=2` и grouped E8 (`QWEN4_E8_VERIFY_GROUP=1`), их Rust/WGSL-ветки и не прошедшая grouped E8 фикстура. Протокол больше не принимает `verify_kernel: "q8_rows2"` или `"e8_group"`; старые бенчмарки с этими вариантами не правились. `ssm_retain` и `mtp_probe` (`aligned`/`chain` для `bench_mtp.py`) сохранены.
+
+**Проверки.** Offline release: **1 мин 22 с** с чистым изолированным `target`. `cargo test --release --offline --locked --jobs 2`: **46 прошли, 0 упали, 5 Vulkan-фикстур пропущены**, сборка тестов **39.83 с**, выполнение **0.02 с**. В том числе проверены план широкого префилла, каузальные списки при переупорядочении и компиляция WGSL. Вместо фикстуры rows2 есть Vulkan-фикстура сравнения широкого Q8-батча с независимыми плитками; она входит в пропущенные. `git diff --check` прошёл.
+
+**Один GPU-smoke на RX 6800**, два последовательных запроса по **3076+48 ID** в одном процессе. Те же замороженные stdin и локальные веса `out_qwen4_e8_uncensored`, что у V2, QSA Q8_0, `--max-seq 32768 --ram-budget-mb 4096`, без `QWEN4_*`. В обоих режимах **48/48 ID** совпали с V2 и со своим стримом; ответы достигли лимита без stop. Общий wall с загрузкой: **84.071 → 58.656 с**.
+
+| Режим | Prefill/setup, мс V2 → V3 | Prefill, ток/с V2 → V3 | Decode, ток/с V2 → V3 | Загрузка выбранного KV, Б V2 → V3 |
+| --- | ---: | ---: | ---: | ---: |
+| `off` | 35741.024 → 21180.898 (−40.74%) | 86.064 → 145.225 | 28.036 → 28.432 | 2 363 017 408 → 2 070 705 536 (−12.37%) |
+| `adaptive` | 35639.994 → 21404.783 (−39.94%) | 86.308 → 143.706 | 34.530 → 36.153 | 2 396 057 792 → 2 103 724 160 (−12.20%) |
+
+Prefill/setup = `elapsed_ms − decode.ms`; скорость префилла — 3076 входных ID за это время. Decode V3: **1653.082/1300.017 мс** (`off`/`adaptive`), скорость по 47 ID без первого токена префилла, включая драфты, подтверждение, кэш и откаты. В `adaptive` принято/предложено **20/24** d1 и **3/6** d2, **2** частичных отката, без MTP fallback. Объём загрузок KV включает префилл и decode, без служебных карт слотов.
+
+На запрос было **192** широких target-батча и один финальный `B=4`; **570** sparse-батчей на уровне отдельных слоёв переупорядочены в каждом режиме. Число prefix readbacks снизилось **512 → 128** (`off`) и **1024 → 256** (`adaptive`). Загрузились **10/10** target slabs и **346.5 МиБ** резидентных MTP-весов; startup staging остался **32 МиБ**. Горячие пулы: **11×2051** строк (24 546 368 Б); индекс — **12 255 232 Б**; Vulkan headroom до и после QSA-буферов — **0 МиБ**, OOM не было.
+
+**Воспроизведение** из `C:\LLM_theory` при свободном GPU (один процесс, без длинных серий):
+
+```powershell
+$base = Join-Path $env:TEMP 'opencode'
+$run = Join-Path $base 'qwen4-qsa-prefill-20261209-v1'
+$m = '.\qwen4_e8_engine\Cargo.toml'
+$t = Join-Path $run 'target'
+cargo build --release --offline --locked --jobs 2 --manifest-path $m --target-dir $t
+cargo test  --release --offline --locked --jobs 2 --manifest-path $m --target-dir $t
+$exe = Join-Path $t 'release\qwen4_e8_engine.exe'
+$sha = '4381b680532c78c67beb0fc02a2339a1be205f0d336a5feb74283a36a6f6823c'
+$logs = Join-Path $run ('gpu-replay-' + (Get-Date -Format yyyyMMdd-HHmmss))
+python -B (Join-Path $base 'qsa_prefill_verify_20261209.py') --engine $exe --engine-sha256 $sha --logs $logs
+```
+
+Артефакты фактического прогона: `$run\{build,test}.*.log`, `$run\gpu-v3\{gate.json,qsa\runs.txt,qsa\stdin.jsonl,qsa\stdout.log,qsa\stderr.log}`. Guard до и после запуска подтвердил `HTTP=000`, `curl=7`, отсутствие процессов движка, конвертации и watchdog. `gate.json` — PASS: точное совпадение с V2, широкий префилл и переупорядочение реально использованы, время префилла и выбранные загрузки снизились, decode не просел.
+
+| Артефакт | SHA256 |
+| --- | --- |
+| Установленный V3 `.exe` | `4381b680532c78c67beb0fc02a2339a1be205f0d336a5feb74283a36a6f6823c` |
+| Сохранённый V2 `qwen4_e8_engine-v2.exe` | `11002e8584c9952cc8a2a4b1ac14a758f511707272f1b992d3d6c4107a1f3e74` |
+| `candidate.sources.sha256` | `b74a99e6cc74fad8ffa25450a26a5fa6552e94f96734bcd27a7447d7f4487b02` |
+| `out_qwen4_e8_uncensored/qwen4_e8.index.json` | `0244d6995054d47eac9be743571aab55e623023cb302ec3b2ee4849944e731d4` |
+| Замороженный `qsa/stdin.jsonl` | `ae3172e0d46af93b4ec8fa2d88e8ba44a07430be26b7fbeee439a3f9ce863370` |
+| V2 `qsa/stdout.log` (эталон) | `ba665b3aed19d9192b560cccbf1ea082ade86c4eddbfd8ce05bf3e00692f9c08` |
+| V3 `qsa/stdout.log` | `4ac76a9ec8f11fb6f3b38e77c2de1328f2db100751cf4c9037095baaa67b52ab` |
+| V3 `qsa/stderr.log` (загрузка и VRAM) | `c24ecabf0c4a95db87c7f8170723b71ae27e0754cdd113714703a625e254e4e2` |
+| V3 `gate.json` | `58be7293ebe3ae32f642dee57b8a2a2261e4a6036d12dd2a85e5e92890cbd158` |
+
+**Установка V3:** `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $run 'promote-prefill.ps1') -CandidateSha256 $sha -SmokeLogs (Join-Path $run 'gpu-v3')`. Скрипт повторно сверил исходники, тесты, smoke, кандидата, V2 и архивные хеши, атомарно заменил только `.exe` и подтвердил его SHA256. Postflight `2026-12-09T17:27:43.9192081+04:00`: **0** `qwen4_e8_engine*`, `HTTP=000`, `curl=7`, конвертер и watchdog не активны. Журнал — `$run\promotion.log`; PDB V3 находится в изолированном `target\release`. Веб UI, live-бинарник, скрипты, веса, старые архивы, частоты и power limit не менялись. Commit, push и публикация не выполнялись.
+
+**Границы проверки:** здесь не повторялись FP32/dense Q8_0 и короткий Q4_0 smoke (предыдущие результаты в §10 и ранее), не запускались полные 32k/128k запросы, не проверялись upstream BF16/FP8 parity, Q4_0 sparse reload на GPU и реальный VRAM OOM/shared-pool fallback.
