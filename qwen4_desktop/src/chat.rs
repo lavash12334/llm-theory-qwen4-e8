@@ -31,7 +31,7 @@ impl Default for Settings {
             model: None,
             window: Window::C512,
             effort: Effort::Off,
-            max_new_tokens: 256,
+            max_new_tokens: 8192,
             sampling: Sampling::default(),
             tools: false,
             workspace: None,
@@ -350,6 +350,7 @@ mod tests {
         let settings = Settings {
             window: Window::C32k,
             tools: true,
+            max_new_tokens: 256,
             ..Settings::default()
         };
         let mut encoder = fixture();
@@ -386,6 +387,7 @@ mod tests {
         let settings = Settings {
             window: Window::C32k,
             tools: true,
+            max_new_tokens: 256,
             ..Settings::default()
         };
         let mut encoder = fixture();
