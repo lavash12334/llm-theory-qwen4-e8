@@ -63,6 +63,7 @@ pub(crate) struct Desktop {
     stats: Metrics,
     budget: Option<(usize, usize, usize)>,
     notice: Option<(String, bool)>,
+    folder_picker: Option<mpsc::Receiver<Option<PathBuf>>>,
 }
 
 impl Desktop {
@@ -119,6 +120,7 @@ impl Desktop {
             stats: Metrics::default(),
             budget: None,
             notice: None,
+            folder_picker: None,
         };
         app.pick_existing_model();
         app
@@ -588,30 +590,49 @@ impl Desktop {
                 )
                 .changed();
         });
-        egui::CollapsingHeader::new("Рабочая папка / совместимость").show(ui, |ui| {
-            let default = self
-                .default_workspace
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
+        caption(ui, "Рабочая папка");
+        let default_ws = self
+            .default_workspace
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let mut open_picker = false;
+        ui.horizontal(|ui| {
+            let picking = self.folder_picker.is_some();
             if ui
-                .add(
-                    TextEdit::singleline(&mut self.workspace)
-                        .hint_text(default)
-                        .desired_width(f32::INFINITY),
-                )
-                .changed()
+                .add_enabled(!picking, egui::Button::new("Выбрать…"))
+                .clicked()
             {
-                settings.workspace = (!self.workspace.trim().is_empty())
-                    .then(|| PathBuf::from(self.workspace.trim()));
+                open_picker = true;
+            }
+            if !self.workspace.trim().is_empty()
+                && ui.small_button("Сброс").clicked()
+            {
+                self.workspace.clear();
+                settings.workspace = None;
                 self.auto_edits = false;
                 changed = true;
             }
-            ui.label(
-                RichText::new("Абсолютный путь. Доступ к файлам ограничен этой папкой.")
-                    .small()
-                    .color(MUTED),
-            );
+        });
+        if ui
+            .add(
+                TextEdit::singleline(&mut self.workspace)
+                    .hint_text(default_ws)
+                    .desired_width(f32::INFINITY),
+            )
+            .changed()
+        {
+            settings.workspace = (!self.workspace.trim().is_empty())
+                .then(|| PathBuf::from(self.workspace.trim()));
+            self.auto_edits = false;
+            changed = true;
+        }
+        ui.label(
+            RichText::new("Абсолютный путь. Доступ к файлам ограничен этой папкой.")
+                .small()
+                .color(MUTED),
+        );
+        egui::CollapsingHeader::new("Совместимость").show(ui, |ui| {
             changed |= ui
                 .checkbox(
                     &mut settings.legacy_tool_responses,
@@ -621,6 +642,9 @@ impl Desktop {
         });
         if changed || reload {
             self.mark_dirty();
+        }
+        if open_picker {
+            self.open_folder_picker(ui.ctx());
         }
         if reload {
             self.budget = None;
@@ -860,11 +884,84 @@ impl Desktop {
             self.follow_after_approval = true;
         }
     }
+    fn open_folder_picker(&mut self, ctx: &Context) {
+        if self.folder_picker.is_some() {
+            return;
+        }
+        let initial = (!self.workspace.trim().is_empty())
+            .then(|| self.workspace.trim().to_owned())
+            .or_else(|| {
+                self.default_workspace
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+            });
+        let (tx, rx) = mpsc::channel();
+        self.folder_picker = Some(rx);
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let picked = pick_windows_folder(initial.as_deref());
+            let _ = tx.send(picked);
+            repaint.request_repaint();
+        });
+    }
+
+    fn poll_folder_picker(&mut self) {
+        let Some(rx) = &self.folder_picker else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Some(path)) => {
+                self.workspace = path.display().to_string();
+                self.history.settings.workspace = Some(path);
+                self.auto_edits = false;
+                self.folder_picker = None;
+                self.mark_dirty();
+            }
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                self.folder_picker = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+
+#[cfg(windows)]
+fn pick_windows_folder(initial: Option<&str>) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let init_line = initial
+        .filter(|p| Path::new(p).exists())
+        .map(|p| format!("$dlg.SelectedPath = '{}'", p.replace('\'', "''")))
+        .unwrap_or_default();
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
+         $dlg.Description = 'Выберите рабочую папку'; \
+         $dlg.ShowNewFolderButton = $true; \
+         {init_line}; \
+         if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $dlg.SelectedPath }}"
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+#[cfg(not(windows))]
+fn pick_windows_folder(_initial: Option<&str>) -> Option<PathBuf> {
+    None
 }
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.events();
+        self.poll_folder_picker();
         self.sidebar(ctx);
         self.header(ctx);
         self.composer(ctx);
@@ -895,17 +992,56 @@ impl Drop for Desktop {
 }
 
 fn set_theme(ctx: &Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = PAGE;
-    visuals.window_fill = CARD;
-    visuals.extreme_bg_color = PAGE;
-    visuals.faint_bg_color = CARD;
-    visuals.override_text_color = Some(INK);
-    visuals.widgets.inactive.bg_fill = RAISED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.selection.bg_fill = Color32::from_rgb(35, 60, 86);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    ctx.set_visuals(visuals);
+    let mut fonts = egui::FontDefinitions::default();
+    let sys_fonts = [
+        ("win_segoe_ui", "C:\\Windows\\Fonts\\segoeui.ttf", false),
+        ("win_segoe_sym", "C:\\Windows\\Fonts\\seguisym.ttf", false),
+        ("win_segoe_emj", "C:\\Windows\\Fonts\\seguiemj.ttf", false),
+        ("win_consola", "C:\\Windows\\Fonts\\consola.ttf", true),
+    ];
+    let mut prop_added = Vec::new();
+    let mut mono_added = Vec::new();
+    for (name, path, is_mono) in sys_fonts {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
+            if is_mono {
+                mono_added.push(name.to_owned());
+            } else {
+                prop_added.push(name.to_owned());
+            }
+        }
+    }
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        for (idx, name) in prop_added.into_iter().enumerate() {
+            family.insert(idx, name);
+        }
+    }
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        for (idx, name) in mono_added.into_iter().enumerate() {
+            family.insert(idx, name);
+        }
+    }
+    ctx.set_fonts(fonts);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.visuals = egui::Visuals::dark();
+    style.visuals.panel_fill = PAGE;
+    style.visuals.window_fill = CARD;
+    style.visuals.extreme_bg_color = PAGE;
+    style.visuals.faint_bg_color = CARD;
+    style.visuals.override_text_color = Some(INK);
+    style.visuals.widgets.inactive.bg_fill = RAISED;
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.selection.bg_fill = Color32::from_rgb(35, 60, 86);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    ctx.set_style(style);
 }
 
 fn model_name(path: &Path) -> &str {
@@ -1007,6 +1143,7 @@ mod tests {
             stats: Metrics::default(),
             budget: None,
             notice: None,
+            folder_picker: None,
         }
     }
 
@@ -1102,7 +1239,7 @@ mod tests {
                 ] {
                     assert!(fonts.has_glyphs(
                         &font,
-                        "Ёж, съешь же ещё этих мягких французских булок, да выпей чаю."
+                        "Ёж, съешь же ещё этих мягких французских булок, да выпей чаю. ₽ ⚠"
                     ));
                 }
             })
