@@ -11,7 +11,7 @@ mod timing;
 pub(crate) use routing::RoutingStats;
 pub(crate) use mtp_probe::{MtpAlignedReport, MtpChainReport};
 pub(crate) use paged_kv::{PagedKvReport, MAX_DENSE_SEQ};
-pub(crate) use qsa::{QsaReport, DEFAULT_QSA_RAM_MB, DEFAULT_QSA_SEQ, MAX_QSA_SEQ};
+pub(crate) use qsa::{QsaReport, DEFAULT_QSA_RAM_MB, DEFAULT_QSA_SEQ, EXPERIMENTAL_QSA_SEQ, MAX_QSA_SEQ};
 pub(crate) use timing::decode::DecodeProfile;
 use routing::{RoutingProbe, ROUTE_WORDS, TARGET_LAYERS};
 
@@ -158,9 +158,11 @@ const OFF_PLE_EMB: u32 = 105552;          // 2048 (after OFF_MLP_OUT + 2048 + 16
 const OFF_PLE_K: u32 = 107600;            // 8192
 const OFF_PLE_V: u32 = 115792;            // 2048
 const BATCH_STRIDE: u32 = 128000;
-const OFF_LOGITS: u32 = 512000;           // 4 * 262144
+const OFF_LOGITS: u32 = 512000;
+const LOGITS_STRIDE: u32 = 262144;
+const ARGMAX_TILE_ROWS: u32 = 4096; // Matches gpu_q8.wgsl.
 const OFF_BATCH_SIZE: u32 = BATCH_STRIDE - 2; // Batch and snapshot counts in lane 0's padding.
-const STATE_TOTAL_F32: u64 = OFF_LOGITS as u64 + MAX_BATCH as u64 * 262144;
+const STATE_TOTAL_F32: u64 = OFF_LOGITS as u64 + MAX_BATCH as u64 * LOGITS_STRIDE as u64;
 
 const OPS_STRIDE: u64 = 256;
 pub const MAX_BATCH: usize = 4; // Logits, verifier, and rollback width.
@@ -229,7 +231,7 @@ enum OpCmd {
     Q8Matvec { slot: u32, m: u32, slab: u32, layout: Q8Layout },
     Q8Multi { slot: u32, total_rows: u32, slab_group: usize, layout: Q8Layout },
     FpMatvec { slot: u32, m: u32 },
-    Argmax { slot: u32 },
+    Argmax { slot: u32, m: u32 },
     Fwht { slot: u32, count: u32 },
     SwigluFwhtDown { slot: u32 },
     MoeGateUp8 { slot: u32, m: u32, direct: Option<MoeDirect> },
@@ -330,6 +332,7 @@ pub struct GpuRunner {
     p_q8_packed: Option<[[wgpu::ComputePipeline; MAX_BATCH]; 2]>,
     p_fp: wgpu::ComputePipeline,
     p_argmax: wgpu::ComputePipeline,
+    p_argmax_tiled: Option<[wgpu::ComputePipeline; 2]>,
     p_fwht: wgpu::ComputePipeline,
     swiglu_fwht: Option<(wgpu::ComputePipeline, wgpu::BindGroup)>,
     p_moe: MoePipelines,
@@ -640,8 +643,7 @@ impl GpuRunner {
         let state_lanes = if qsa_ram_budget.is_some() { QSA_PREFILL_BATCH } else { MAX_BATCH };
         // Wide prefill reuses the head's scratch space; only narrow batches run the head.
         let state_words = STATE_TOTAL_F32.max(state_lanes as u64 * u64::from(BATCH_STRIDE));
-        let state_buf = create_buffer(&device, "state_buf", state_words * 4,
-            Usage::STORAGE | Usage::COPY_DST | if bench_mtp { Usage::COPY_SRC } else { Usage::empty() })?;
+        let state_buf = create_buffer(&device, "state_buf", state_words * 4, rw)?;
         let paged_layout = (qsa_ram_budget.is_none() && max_seq > DEFAULT_MAX_SEQ)
             .then(|| paged_kv::Layout::new(max_seq, mtp_loaded.is_some()));
         let paged_kv = paged_layout.map(|layout| paged_kv::PagedKv::new(&device, layout)).transpose()?;
@@ -667,7 +669,13 @@ impl GpuRunner {
         let route_words = if trace_routing { ROUTE_WORDS * TARGET_LAYERS } else { routing::TOP_K * state_lanes };
         let top8_idx_buf = create_buffer(&device, "top8_idx", (route_words * 4) as u64,
             Usage::STORAGE | if trace_routing { Usage::COPY_SRC } else { Usage::empty() })?;
-        let argmax_buf = create_buffer(&device, "argmax_out", 16, Usage::STORAGE | Usage::COPY_SRC
+        let argmax_tiled = match std::env::var("QWEN4_ARGMAX_TILED").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => qsa_ram_budget.is_some(),
+        };
+        let argmax_words = MAX_BATCH + if argmax_tiled { 2 * MAX_BATCH * (LOGITS_STRIDE / ARGMAX_TILE_ROWS) as usize } else { 0 };
+        let argmax_buf = create_buffer(&device, "argmax_out", (argmax_words * 4) as u64, Usage::STORAGE | Usage::COPY_SRC
             | if bench_mtp { Usage::COPY_DST } else { Usage::empty() })?;
         let readback_buf = create_buffer(&device, "readback_u32", 16, Usage::MAP_READ | Usage::COPY_DST)?;
 
@@ -1077,7 +1085,7 @@ impl GpuRunner {
             slab_idx: 0, scales_off: 0, quants_off: 0,
             m_rows: lm_m, k_cols: 0, x_off: OFF_LOGITS, y_off: 0, aux_off: 0,
         }));
-        commands.push(OpCmd::Argmax { slot: s_am });
+        commands.push(OpCmd::Argmax { slot: s_am, m: lm_m });
 
         // 4b) Optional MTP 1-layer speculative draft schedule
         let mtp = if mtp_loaded.is_some() {
@@ -1195,7 +1203,7 @@ impl GpuRunner {
             emit_hc("mtp.hyper_connection_mixer", false, Some((OFF_MLP_OUT, OFF_INJ)), &mut ops_data, &mut mtp_cmds)?;
             let mtp_head_start = mtp_cmds.len();
             emit_matvec("lm_head.weight", OFF_MIXED_X, OFF_LOGITS, &mut ops_data, &mut mtp_cmds)?;
-            mtp_cmds.push(OpCmd::Argmax { slot: s_am });
+            mtp_cmds.push(OpCmd::Argmax { slot: s_am, m: lm_m });
 
             // Only recursive draft steps use the small vocabulary. Keep the
             // full head on the first draft and all target verification lanes.
@@ -1225,7 +1233,7 @@ impl GpuRunner {
                     slab_idx: 0, scales_off: 0, quants_off: 0, m_rows: row,
                     k_cols: 0, x_off: OFF_LOGITS, y_off: 0, aux_off: 0,
                 }));
-                head.push(OpCmd::Argmax { slot });
+                head.push(OpCmd::Argmax { slot, m: row });
                 Ok(head)
             };
             let shortlist_head = build_shortlist(&DEFAULT_HEAD_RANGES)?;
@@ -1495,12 +1503,14 @@ impl GpuRunner {
         let p_q8_multi = mk(&pl_q8, &m_q8, "q8_matvec_multi");
         let p_q8_multi_direct = mk_direct("q8_matvec_multi");
         let q8_tiled = std::env::var("QWEN4_Q8_TILED").unwrap_or_else(|_| "all".into());
+        let pack_prefetch = std::env::var("QWEN4_Q8_PACK_PREFETCH").as_deref() == Ok("1");
         let mk_q8_tile = |entry, merged: bool, batch: usize| {
             mk_with(&pl_q8, &m_q8, entry, wgpu::PipelineCompilationOptions {
                 constants: &HashMap::from([
                     ("Q8_DIRECT_SLAB".to_owned(), 1.0),
                     ("Q8_BATCH".to_owned(), batch as f64),
                     ("Q8_MERGED".to_owned(), f64::from(u8::from(merged))),
+                    ("Q8_PACK_PREFETCH".to_owned(), f64::from(u8::from(entry == "q8_matvec_packed" && pack_prefetch))),
                 ]),
                 ..Default::default()
             })
@@ -1509,10 +1519,18 @@ impl GpuRunner {
         let p_q8_multi_tiled = matches!(q8_tiled.as_str(), "1" | "all").then(|| mk_tiled("q8_matvec_tiled", true));
         let p_q8_matvec_tiled = (q8_tiled == "all").then(|| mk_tiled("q8_matvec_tiled", false));
         let p_q8_packed = (!model.packed_q8.is_empty() || !mtp_packed_q8.is_empty()).then(|| {
+            if pack_prefetch { eprintln!("[GpuRunner] Q8 packed weights: paired-load prefetch enabled"); }
             [mk_tiled("q8_matvec_packed", false), mk_tiled("q8_matvec_packed", true)]
         });
         let p_fp = mk(&pl_q8_aux, &m_q8, "fp_matvec_state");
         let p_argmax = mk(&pl_q8_aux, &m_q8, "argmax_state");
+        let p_argmax_tiled = argmax_tiled.then(|| {
+            eprintln!("[GpuRunner] Tiled full-vocabulary argmax enabled");
+            let partial = mk_with(&pl_q8_aux, &m_q8, "argmax_state", wgpu::PipelineCompilationOptions {
+                constants: &HashMap::from([("ARGMAX_TILED".to_owned(), 1.0)]), ..Default::default()
+            });
+            [partial, mk(&pl_q8_aux, &m_q8, "argmax_finish_tiles")]
+        });
         let p_fwht = mk(&pl_e8, &m_e8, "fwht_batch");
         let e8_shuffle = std::env::var("QWEN4_E8_SHUFFLE").as_deref() == Ok("1");
         let mk_moe = |direct: bool, quant_mode: u32| {
@@ -1578,6 +1596,7 @@ impl GpuRunner {
             p_q8_packed,
             p_fp,
             p_argmax,
+            p_argmax_tiled,
             p_fwht,
             swiglu_fwht,
             p_moe,
@@ -1653,6 +1672,14 @@ impl GpuRunner {
     }
 
     pub(crate) fn qsa_report(&self) -> Option<QsaReport> { self.qsa.as_ref().map(qsa::Qsa::report) }
+
+    pub(crate) fn release_qsa_files(&mut self) {
+        if let Some(qsa) = &mut self.qsa { qsa.release_files(); }
+    }
+
+    pub(crate) fn probe_qsa_window(&self) {
+        self.qsa.as_ref().expect("requires --qsa").probe_window(self.has_mtp());
+    }
 
     // The caller supplies the *committed* target prefix, not the verified
     // batch length. MTP's next_pos has already discarded speculative d2+.
@@ -1791,9 +1818,18 @@ impl GpuRunner {
                     cp.set_bind_group(0, &self.bg_q8_0, &[slot * OPS_STRIDE as u32, 0]);
                     cp.dispatch_workgroups(m, 1, projection_tiles);
                 }
-                OpCmd::Argmax { slot } => {
-                    cp.set_pipeline(&self.p_argmax);
+                OpCmd::Argmax { slot, m } => {
                     cp.set_bind_group(0, &self.bg_q8_0, &[slot * OPS_STRIDE as u32, 0]);
+                    if let Some([partial, finish]) = &self.p_argmax_tiled {
+                        if (65537..=LOGITS_STRIDE).contains(&m) {
+                            cp.set_pipeline(partial);
+                            cp.dispatch_workgroups(m.div_ceil(ARGMAX_TILE_ROWS), bs, 1);
+                            cp.set_pipeline(finish);
+                            cp.dispatch_workgroups(1, bs, 1);
+                            continue;
+                        }
+                    }
+                    cp.set_pipeline(&self.p_argmax);
                     cp.dispatch_workgroups(1, bs, 1);
                 }
                 OpCmd::Fwht { slot, count } => {
@@ -1979,15 +2015,15 @@ impl GpuRunner {
     /// MTP row t uses target hidden[t] and the embedding of token[t+1]. For
     /// cache-only steps the lower scratch lanes are overwritten, but any source
     /// lanes at or above tokens.len() remain available for the next draft.
-    fn run_mtp(&mut self, tokens: &[usize], pos: usize, src_lane: usize, pass: MtpPass) -> Result<(), String> {
+    fn run_mtp(&mut self, tokens: &[usize], pos: usize, src_lane: usize, pass: MtpPass) -> Result<Vec<usize>, String> {
         self.stage_mtp(tokens, pos, src_lane, pass);
         let bs = tokens.len();
         if let Some(mut qsa) = self.qsa.take() {
             let result = self.run_qsa_mtp(&mut qsa, bs, pos, pass);
             self.qsa = Some(qsa);
-            result?;
+            let ids = result?;
             self.mtp.as_mut().unwrap().next_pos = pos + bs;
-            return Ok(());
+            return Ok(ids);
         }
         let draft = pass != MtpPass::Cache;
         let markers = self.decode_timing.as_mut().map(|t| t.mark_pass(if draft { Stage::Draft } else { Stage::Cache }));
@@ -2005,7 +2041,7 @@ impl GpuRunner {
         }
         self.queue.submit(Some(enc.finish()));
         self.mtp.as_mut().unwrap().next_pos = pos + bs;
-        Ok(())
+        Ok(if draft { self.read_argmax(bs) } else { Vec::new() })
     }
 
     /// Populate the MTP attention prefix without computing Q, MoE or logits.
@@ -2023,8 +2059,8 @@ impl GpuRunner {
         let mut count = 0;
         for (i, proposal) in out.iter_mut().enumerate() {
             let (lane, head) = if i == 0 { (src_lane, RecursiveHead::Full) } else { (0, recursive_head) };
-            self.run_mtp(&[token], pos + i, lane, MtpPass::Draft(head))?;
-            token = head.token(self.read_argmax(1)[0]);
+            let ids = self.run_mtp(&[token], pos + i, lane, MtpPass::Draft(head))?;
+            token = head.token(ids[0]);
             *proposal = token;
             count += 1;
             if STOP_TOKENS.contains(&token) { break; }
@@ -2154,6 +2190,45 @@ impl GpuRunner {
 
     pub fn prefill_batch_gpu(&mut self, tokens: &[usize], pos: usize, logits: bool) -> Result<Vec<usize>, String> {
         self.forward_batch(tokens, pos, false, logits, None, VerifierKernels::LEGACY)
+    }
+
+    /// Called immediately after the head-bearing target prefill, before MTP
+    /// reuses the lane. lm_head and argmax never write to OFF_MIXED_X, so
+    /// this is the input to lm_head, not a draft or a post-head activation.
+    pub(crate) fn read_prefill_hidden(&self, lane: usize) -> Result<Vec<f32>, String> {
+        const BYTES: u64 = 2048 * 4;
+        assert!(lane < MAX_BATCH);
+        let readback = create_buffer(&self.device, "Last prefill hidden", BYTES,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST).map_err(|e| e.to_string())?;
+        self.with_state_readback(lane as u64 * u64::from(BATCH_STRIDE) + u64::from(OFF_MIXED_X), &readback, "prefill hidden", |hidden| {
+            if hidden.iter().any(|x| !x.is_finite()) { return Err("Non-finite value in prefill hidden".into()); }
+            Ok(hidden.to_vec())
+        })
+    }
+
+    pub(crate) fn sampling_readback(&self, vocab: usize) -> Result<wgpu::Buffer, String> {
+        if !(1..=LOGITS_STRIDE as usize).contains(&vocab) { return Err("Sampling vocabulary exceeds GPU logit layout".into()); }
+        create_buffer(&self.device, "Target logits for sampling", vocab as u64 * 4,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn with_logits<T>(&self, lane: usize, readback: &wgpu::Buffer, f: impl FnOnce(&[f32]) -> Result<T, String>) -> Result<T, String> {
+        assert!(lane < MAX_BATCH && readback.size() <= u64::from(LOGITS_STRIDE) * 4);
+        self.with_state_readback(u64::from(OFF_LOGITS) + lane as u64 * u64::from(LOGITS_STRIDE), readback, "sampling logits", f)
+    }
+
+    fn with_state_readback<T>(&self, first: u64, readback: &wgpu::Buffer, label: &str, f: impl FnOnce(&[f32]) -> Result<T, String>) -> Result<T, String> {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&self.state_buf, first * 4, readback, 0, readback.size());
+        self.queue.submit(Some(enc.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("Cannot read {label}: {e}"))?;
+        let result = f(bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range()));
+        readback.unmap();
+        result
     }
 
     /// Verify speculative tokens and keep a checkpoint for each proper prefix.
@@ -2354,12 +2429,17 @@ fn q8_tile_shader_specializations_compile_without_a_gpu() {
     for entry in ["q8_matvec_tiled", "q8_matvec_packed"] {
         for batch in 1..=MAX_BATCH {
             for merged in [0.0, 1.0] {
-                compile(entry, &[
-                    ("Q8_DIRECT_SLAB", 1.0), ("Q8_BATCH", batch as f64), ("Q8_MERGED", merged),
-                ]);
+                for prefetch in [0.0, 1.0] {
+                    compile(entry, &[
+                        ("Q8_DIRECT_SLAB", 1.0), ("Q8_BATCH", batch as f64), ("Q8_MERGED", merged), ("Q8_PACK_PREFETCH", prefetch),
+                    ]);
+                }
             }
         }
     }
+    compile("argmax_state", &[]);
+    compile("argmax_state", &[("ARGMAX_TILED", 1.0)]);
+    compile("argmax_finish_tiles", &[]);
 }
 
 #[cfg(test)]

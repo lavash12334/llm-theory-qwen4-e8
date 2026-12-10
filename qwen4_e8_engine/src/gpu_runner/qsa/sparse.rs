@@ -23,11 +23,11 @@ impl Qsa {
         if lanes.is_empty() { return Ok(device.create_command_encoder(&Default::default())); }
         let base = layer * self.max_seq;
         let pool = self.pool(layer);
-        let slot_base = (pool * LANE_ROWS) as u32;
+        let slot_base = (pool * self.hot_capacity) as u32;
         let mut order: Vec<_> = (0..lanes.len()).collect();
         if scored && lanes.len() > MAX_BATCH {
             let resident = self.slots[pool].resident_rows().filter_map(|key| key.checked_sub(base)).filter(|&row| row < new.start);
-            if let Some(better) = reuse_order(lanes, resident, new.start, LANE_ROWS) {
+            if let Some(better) = reuse_order(lanes, resident, new.start, self.hot_capacity) {
                 order = better;
                 self.traffic.reordered_batches += 1;
             }

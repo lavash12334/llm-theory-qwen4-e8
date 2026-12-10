@@ -693,3 +693,9 @@ python -B (Join-Path $base 'qsa_prefill_verify_20261209.py') --engine $exe --eng
 **Установка V3:** `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $run 'promote-prefill.ps1') -CandidateSha256 $sha -SmokeLogs (Join-Path $run 'gpu-v3')`. Скрипт повторно сверил исходники, тесты, smoke, кандидата, V2 и архивные хеши, атомарно заменил только `.exe` и подтвердил его SHA256. Postflight `2026-12-09T17:27:43.9192081+04:00`: **0** `qwen4_e8_engine*`, `HTTP=000`, `curl=7`, конвертер и watchdog не активны. Журнал — `$run\promotion.log`; PDB V3 находится в изолированном `target\release`. Веб UI, live-бинарник, скрипты, веса, старые архивы, частоты и power limit не менялись. Commit, push и публикация не выполнялись.
 
 **Границы проверки:** здесь не повторялись FP32/dense Q8_0 и короткий Q4_0 smoke (предыдущие результаты в §10 и ранее), не запускались полные 32k/128k запросы, не проверялись upstream BF16/FP8 parity, Q4_0 sparse reload на GPU и реальный VRAM OOM/shared-pool fallback.
+
+## 12. На будущее: Tool Calling и агентный режим
+
+- **Нативная база уже есть:** `tokenizer.json` и `encoding_qwen4.py` (`Qwen4ChatEncoder`) уже поддерживают спецтокены `<tool_call>` (`248058`) / `</tool_call>` (`248059`) и формат передачи `tools` + `tool` role в историю диалога.
+- **Этап 1 (веб-инструменты):** добавить в `web_chat.py` парсер `<tool_call>...</tool_call>`, цикл выполнения (tool loop) и 2 безопасных инструмента: поиск в интернете (`web_search`) + чтение/парсинг страниц (`fetch_url`), с отображением вызовов в UI.
+- **Этап 2 (локальный агент с подтверждением):** чтение/правка файлов в заданном workspace и выполнение команд терминала с обязательным подтверждением пользователя в веб-морде перед записью/запуском.

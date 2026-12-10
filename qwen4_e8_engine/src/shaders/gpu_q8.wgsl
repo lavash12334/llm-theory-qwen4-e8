@@ -60,6 +60,7 @@ fn read_slab_u32(slab: u32, word_idx: u32) -> u32 {
 
 override Q8_BATCH: u32 = 1u;
 override Q8_MERGED: bool = true;
+override Q8_PACK_PREFETCH: bool = false;
 
 fn q8_dot4_ordered(w: vec4<f32>, x: vec4<f32>) -> f32 {
     return w.x * x.x + w.y * x.y + w.z * x.z + w.w * x.w;
@@ -67,9 +68,14 @@ fn q8_dot4_ordered(w: vec4<f32>, x: vec4<f32>) -> f32 {
 
 fn q8_tiled_accumulate(acc: vec4<f32>, sc: f32, word: u32, x0: vec4<f32>,
     x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>) -> vec4<f32> {
-    let w = vec4<f32>(f32(i32(word << 24u) >> 24u),
-        f32(i32(word << 16u) >> 24u), f32(i32(word << 8u) >> 24u),
-        f32(i32(word) >> 24u)) * sc;
+    var w: vec4<f32>;
+    if (Q8_PACK_PREFETCH) {
+        w = vec4<f32>(unpack4xI8(word)) * sc;
+    } else {
+        w = vec4<f32>(f32(i32(word << 24u) >> 24u),
+            f32(i32(word << 16u) >> 24u), f32(i32(word << 8u) >> 24u),
+            f32(i32(word) >> 24u)) * sc;
+    }
     var sum = acc;
     sum.x += q8_dot4_ordered(w, x0);
     if (Q8_BATCH > 1u) { sum.y += q8_dot4_ordered(w, x1); }
@@ -159,6 +165,27 @@ fn q8_matvec_tiled(
     q8_write_tile(group, lane, sg_size, valid, tile, acc0, acc1, acc2, acc3);
 }
 
+struct Q8PackedSums { a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32> }
+
+fn q8_packed_step(sums: Q8PackedSums, x: u32, scale_off: u32, block: u32, w: vec4<u32>) -> Q8PackedSums {
+    let stride = BATCH_STRIDE >> 2u;
+    let x0 = state4[x];
+    var x1 = vec4<f32>(0.0);
+    var x2 = vec4<f32>(0.0);
+    var x3 = vec4<f32>(0.0);
+    if (Q8_BATCH > 1u) { x1 = state4[x + stride]; }
+    if (Q8_BATCH > 2u) { x2 = state4[x + 2u * stride]; }
+    if (Q8_BATCH > 3u) { x3 = state4[x + 3u * stride]; }
+    let packed_scale = slab0_packed[scale_off + (block >> 1u)];
+    let s = select(packed_scale.xy, packed_scale.zw, (block & 1u) != 0u);
+    let scales = vec4(unpack2x16float(s.x), unpack2x16float(s.y));
+    return Q8PackedSums(
+        q8_tiled_accumulate(sums.a, scales.x, w.x, x0, x1, x2, x3),
+        q8_tiled_accumulate(sums.b, scales.y, w.y, x0, x1, x2, x3),
+        q8_tiled_accumulate(sums.c, scales.z, w.z, x0, x1, x2, x3),
+        q8_tiled_accumulate(sums.d, scales.w, w.w, x0, x1, x2, x3));
+}
+
 // Same lanes, block order and reduction as q8_matvec_tiled. The upload
 // packs one four-row vector per quant word and eight scale halves per pair
 // of blocks, so an invocation can load four rows with one aligned read.
@@ -172,10 +199,8 @@ fn q8_matvec_packed(
     let lane = lid.x & 63u;
     let mg = (wid.x + wid.y * 65535u) * 8u + group * 4u;
     let valid = mg < select(op.m_rows, mop.total_rows, Q8_MERGED);
-    var acc0 = vec4<f32>(0.0);
-    var acc1 = vec4<f32>(0.0);
-    var acc2 = vec4<f32>(0.0);
-    var acc3 = vec4<f32>(0.0);
+    let zero = vec4<f32>(0.0);
+    var sums = Q8PackedSums(zero, zero, zero, zero);
     var tile: Q8Tile;
     if (valid) {
         tile = q8_tile(mg, wid.z * Q8_BATCH);
@@ -184,30 +209,27 @@ fn q8_matvec_packed(
         let sc_off = (tile.scales >> 4u) + tile_row * (blocks >> 1u);
         let q_off = (tile.quants >> 4u) + tile_row * (tile.cols >> 2u);
         let w_idx = lane & 7u;
-        let stride = BATCH_STRIDE >> 2u;
-        for (var b0 = 0u; b0 < blocks; b0 += 8u) {
+        var b0 = 0u;
+        if (Q8_PACK_PREFETCH) {
+            // Issue both quant reads before the dependent dot products, but
+            // keep the original per-lane accumulation and reduction order.
+            for (; b0 + 8u < blocks; b0 += 16u) {
+                let b = b0 + (lane >> 3u);
+                let q = b * 8u + w_idx;
+                let first = slab0_packed[q_off + q];
+                let second = slab0_packed[q_off + q + 64u];
+                sums = q8_packed_step(sums, tile.x + q, sc_off, b, first);
+                sums = q8_packed_step(sums, tile.x + q + 64u, sc_off, b + 8u, second);
+            }
+        }
+        for (; b0 < blocks; b0 += 8u) {
             let b = b0 + (lane >> 3u);
             let q = b * 8u + w_idx;
-            let off = tile.x + q;
-            let x0 = state4[off];
-            var x1 = vec4<f32>(0.0);
-            var x2 = vec4<f32>(0.0);
-            var x3 = vec4<f32>(0.0);
-            if (Q8_BATCH > 1u) { x1 = state4[off + stride]; }
-            if (Q8_BATCH > 2u) { x2 = state4[off + 2u * stride]; }
-            if (Q8_BATCH > 3u) { x3 = state4[off + 3u * stride]; }
-            let packed_scale = slab0_packed[sc_off + (b >> 1u)];
-            let s = select(packed_scale.xy, packed_scale.zw, (b & 1u) != 0u);
-            let scales = vec4(unpack2x16float(s.x), unpack2x16float(s.y));
-            let w = slab0_packed[q_off + q];
-            acc0 = q8_tiled_accumulate(acc0, scales.x, w.x, x0, x1, x2, x3);
-            acc1 = q8_tiled_accumulate(acc1, scales.y, w.y, x0, x1, x2, x3);
-            acc2 = q8_tiled_accumulate(acc2, scales.z, w.z, x0, x1, x2, x3);
-            acc3 = q8_tiled_accumulate(acc3, scales.w, w.w, x0, x1, x2, x3);
+            sums = q8_packed_step(sums, tile.x + q, sc_off, b, slab0_packed[q_off + q]);
         }
     }
 
-    q8_write_tile(group, lane, sg_size, valid, tile, acc0, acc1, acc2, acc3);
+    q8_write_tile(group, lane, sg_size, valid, tile, sums.a, sums.b, sums.c, sums.d);
 }
 
 fn q8_write_tile(group: u32, lane: u32, sg_size: u32, valid: bool, tile: Q8Tile,
@@ -554,6 +576,36 @@ fn fp_matvec_state(
 
 var<workgroup> am_val: array<f32, 256>;
 var<workgroup> am_idx: array<u32, 256>;
+override ARGMAX_TILED: bool = false;
+const ARGMAX_TILE_ROWS: u32 = 4096u;
+const ARGMAX_TILES: u32 = LOGITS_STRIDE / ARGMAX_TILE_ROWS;
+
+fn argmax_scratch(lane: u32, tile: u32) -> u32 {
+    return 4u + 2u * (lane * ARGMAX_TILES + tile);
+}
+
+// Legacy ties come from the left child of the 128,64,...,1 tree, not
+// from ascending token ID. Compare that lane priority across tiles, then
+// the first logit in the lane's original strided walk.
+fn argmax_precedes(a: u32, b: u32) -> bool {
+    let ar = reverseBits(a & 255u);
+    let br = reverseBits(b & 255u);
+    return ar < br || (ar == br && a < b);
+}
+
+fn argmax_reduce(tid: u32, width: u32, cross_tile_ties: bool) {
+    for (var s = width >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            let v = am_val[tid + s];
+            let idx = am_idx[tid + s];
+            if (v > am_val[tid] || (cross_tile_ties && v == am_val[tid] && argmax_precedes(idx, am_idx[tid]))) {
+                am_val[tid] = v;
+                am_idx[tid] = idx;
+            }
+        }
+        workgroupBarrier();
+    }
+}
 
 @compute @workgroup_size(256, 1, 1)
 fn argmax_state(
@@ -562,12 +614,13 @@ fn argmax_state(
 ) {
     let b = wid.y;
     let tid = lid.x;
-    let n = op.m_rows; // vocab_size
+    let start = select(0u, wid.x * ARGMAX_TILE_ROWS, ARGMAX_TILED);
+    let end = select(op.m_rows, min(op.m_rows, start + ARGMAX_TILE_ROWS), ARGMAX_TILED);
     let base = op.x_off + b * LOGITS_STRIDE; // logits offset in state
 
     var best_v: f32 = -1e30;
     var best_i: u32 = 0u;
-    for (var i = tid; i < n; i += 256u) {
+    for (var i = start + tid; i < end; i += 256u) {
         let v = state[base + i];
         if (v > best_v) {
             best_v = v;
@@ -578,22 +631,37 @@ fn argmax_state(
     am_idx[tid] = best_i;
     workgroupBarrier();
 
-    var s = 128u;
-    loop {
-        if (s == 0u) { break; }
-        if (tid < s) {
-            if (am_val[tid + s] > am_val[tid]) {
-                am_val[tid] = am_val[tid + s];
-                am_idx[tid] = am_idx[tid + s];
-            }
-        }
-        workgroupBarrier();
-        s = s >> 1u;
-    }
+    argmax_reduce(tid, 256u, false);
 
     if (tid == 0u) {
-        argmax_out[b] = am_idx[0];
+        if (ARGMAX_TILED) {
+            let slot = argmax_scratch(b, wid.x);
+            argmax_out[slot] = bitcast<u32>(am_val[0]);
+            argmax_out[slot + 1u] = am_idx[0];
+        } else {
+            argmax_out[b] = am_idx[0];
+        }
     }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn argmax_finish_tiles(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    var v = -1e30;
+    var idx = 0u;
+    let tid = lid.x;
+    if (tid * ARGMAX_TILE_ROWS < op.m_rows) {
+        let slot = argmax_scratch(wid.y, tid);
+        v = bitcast<f32>(argmax_out[slot]);
+        idx = argmax_out[slot + 1u];
+    }
+    am_val[tid] = v;
+    am_idx[tid] = idx;
+    workgroupBarrier();
+    argmax_reduce(tid, 64u, true);
+    if (tid == 0u) { argmax_out[wid.y] = am_idx[0]; }
 }
 
 @compute @workgroup_size(256, 1, 1)

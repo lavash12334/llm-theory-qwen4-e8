@@ -3,12 +3,19 @@
 const QSA_ROWS: u32 = 2051u;
 const QSA_LIST_WORDS: u32 = QSA_ROWS + 1u;
 override QSA_DENSE: bool = false; // the entire causal prefix is resident in logical order
+override QSA_V_PREFETCH: bool = false;
 @group(0) @binding(6) var<storage, read> selected_slots: array<u32>;
 var<workgroup> qsa_scores: array<f32, 2051>;
+var<workgroup> qsa_slot_pairs: array<u32, 1026>;
 
 fn qsa_slot(map: u32, t: u32) -> u32 {
     if (QSA_DENSE) { return op.p2 + t; }
+    if (QSA_V_PREFETCH) { return (qsa_slot_pairs[t >> 1u] >> ((t & 1u) * 16u)) & 0xffffu; }
     return selected_slots[map + 1u + t];
+}
+
+fn qsa_v_base(map: u32, t: u32, kh_off: u32) -> u32 {
+    return qsa_slot(map, t) * ROW_WORDS + kh_off + VECTOR_WORDS;
 }
 
 @compute @workgroup_size(256)
@@ -29,6 +36,17 @@ fn qsa_gqa(
         let header = selected_slots[map];
         seq = header & 0xffffu;
         token_lane = header >> 16u;
+    }
+    if (QSA_V_PREFETCH && !QSA_DENSE) {
+        // Cache the map so each K/V read can find its slot without a
+        // dependent VRAM read. All physical slot numbers fit in 16 bits.
+        for (var t = d * 2u; t < seq; t += 512u) {
+            let lo = selected_slots[map + 1u + t];
+            var hi = 0u;
+            if (t + 1u < seq) { hi = selected_slots[map + 2u + t]; }
+            qsa_slot_pairs[t >> 1u] = lo | (hi << 16u);
+        }
+        workgroupBarrier();
     }
     let b_off = token_lane * BATCH_STRIDE;
     let kh_off = (qh >> 3u) * (2u * VECTOR_WORDS);
@@ -76,9 +94,23 @@ fn qsa_gqa(
         var sum_exp = sum_by_wave[0];
         for (var w = 1u; w < n_waves; w++) { sum_exp += sum_by_wave[w]; }
         var v = vec4<f32>(0.0);
-        for (var t = 0u; t < seq; t++) {
-            let vb = qsa_slot(map, t) * ROW_WORDS + kh_off + VECTOR_WORDS;
-            v += qsa_scores[t] * load_q8x4(vb, d);
+        var t = 0u;
+        if (QSA_V_PREFETCH) {
+            // Issue independent loads before the dependent FP32 adds, but
+            // do not split or reassociate the ascending-row accumulation.
+            for (; t + 3u < seq; t += 4u) {
+                let v0 = load_q8x4(qsa_v_base(map, t, kh_off), d);
+                let v1 = load_q8x4(qsa_v_base(map, t + 1u, kh_off), d);
+                let v2 = load_q8x4(qsa_v_base(map, t + 2u, kh_off), d);
+                let v3 = load_q8x4(qsa_v_base(map, t + 3u, kh_off), d);
+                v += qsa_scores[t] * v0;
+                v += qsa_scores[t + 1u] * v1;
+                v += qsa_scores[t + 2u] * v2;
+                v += qsa_scores[t + 3u] * v3;
+            }
+        }
+        for (; t < seq; t++) {
+            v += qsa_scores[t] * load_q8x4(qsa_v_base(map, t, kh_off), d);
         }
         let g = load_f32x4(b_off + op.p1 + qh * 512u + 256u, d);
         let y = (v / max(sum_exp, 1e-12)) / (vec4<f32>(1.0) + exp(-g));

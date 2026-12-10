@@ -1,5 +1,5 @@
-//! Opt-in sparse GQA. Each layer keeps at most one 2051-row hot set, or
-//! shares that pool with the other layers if the larger allocation fails.
+//! Opt-in sparse GQA. Keep a logical prefix resident per layer when possible,
+//! then use a CPU-managed hot pool to fetch selected host-backed rows.
 
 mod prefix;
 mod ram;
@@ -8,32 +8,39 @@ mod sparse;
 use super::paged_kv::{self, PAGE_TOKENS, ROW_BYTES};
 use super::qsa_index::{self, Index, GROUP, TOP};
 use super::qsa_index::hot::{GpuSlots, SlotTable, LANE_ROWS, MAP_WORDS, RECORD_BYTES};
+use super::qsa_index::resident::{ResidentMap, RESIDENT_ROWS};
 use super::{GpuRunner, LayerOp, MtpPass, OpCmd, RecursiveHead, VerifierKernels, MAX_BATCH, OFF_ATTN_CORE,
     OFF_QKV_ACT, OFF_Q_ROT, OPS_STRIDE, QSA_PREFILL_BATCH};
 use crate::loader::{create_buffer, GpuAllocError};
 use prefix::PrefixBatch;
+use ram::{Backing, Format};
 use serde::Serialize;
 use std::{collections::HashMap, num::NonZeroU64, ops::Range, sync::mpsc};
 use wgpu::BufferUsages as Usage;
 
 pub(crate) const DEFAULT_QSA_SEQ: usize = 32768;
-pub(crate) const MAX_QSA_SEQ: usize = 131072;
+pub(crate) const MAX_QSA_SEQ: usize = 524288;
+pub(crate) const EXPERIMENTAL_QSA_SEQ: usize = 1048576;
 pub(crate) const DEFAULT_QSA_RAM_MB: usize = 4096;
 pub(super) const PROJECTION: u32 = super::OFF_QKV_RAW; // Unused at full-attention layers.
 const MIB: usize = 1024 * 1024;
 const RAM_HEADROOM: usize = 256 * MIB;
 const KV_BATCH_BYTES: usize = QSA_PREFILL_BATCH * ROW_BYTES;
+const _: () = assert!(RESIDENT_ROWS * (paged_kv::TARGET_LAYERS + 1) <= (1 << 16)); // Packed GQA slot cache.
 
 pub(super) struct Qsa {
     max_seq: usize,
     ram_budget: usize,
-    ram_format: ram::Format,
+    ram_format: Format,
+    kv_backing: Backing,
     layer_norms: Vec<[u32; 2]>,
     pages: Vec<ram::RamPages>,
     index: Index,
     hot: GpuSlots,
+    hot_capacity: usize,
     slots: Vec<SlotTable>,
     prefix_mapped: Vec<bool>,
+    resident_map: Option<ResidentMap>,
     new_rows: wgpu::Buffer,
     readback: wgpu::Buffer,
     staging: wgpu::Buffer,
@@ -49,12 +56,13 @@ pub(super) struct Qsa {
 #[derive(Default, Clone, Copy, Serialize)]
 struct Traffic {
     scored_batches: usize,
+    resident_scored_batches: usize,
     split_batches: usize,
     wide_prefill_batches: usize,
     reordered_batches: usize,
     sparse_staging_batches: usize,
     prefix_readbacks: usize, // One readback per resident prefix graph, not per layer.
-    selected_rows: usize, // Deduplicated within each attention dispatch.
+    selected_rows: usize, // Deduplicated within CPU-planned or dense dispatches only.
     hit_rows: usize,
     evicted_rows: usize,
     upload_rows: usize,
@@ -73,9 +81,12 @@ pub(crate) struct QsaReport {
     hot_bytes: usize,
     hot_pools: usize,
     compact_key_bytes: usize,
+    index_bytes: usize,
     ram_bytes: usize,
+    file_bytes: usize,
     ram_budget_bytes: usize,
-    ram_format: ram::Format,
+    kv_backing: Backing,
+    ram_format: Format,
     target_full_pages: usize,
     mtp_full_pages: usize,
     #[serde(flatten)]
@@ -98,6 +109,29 @@ impl PageRam {
     // pages grow. A transient physical dip must not abort the request or
     // change its quantization; keep commit headroom for actual allocations.
     fn growth_capacity(&self) -> usize { self.commit.saturating_sub(RAM_HEADROOM) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreMode { Auto, Ram, File }
+
+impl StoreMode {
+    fn from_env() -> Result<Self, String> {
+        use std::env::VarError::NotPresent;
+        match std::env::var("QWEN4_QSA_KV_STORE") {
+            Err(NotPresent) => Ok(Self::Auto),
+            Ok(value) if value == "auto" => Ok(Self::Auto),
+            Ok(value) if value == "ram" => Ok(Self::Ram),
+            Ok(value) if value == "file" => Ok(Self::File),
+            _ => Err("QWEN4_QSA_KV_STORE expects auto, ram or file".into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Admission {
+    format: Format,
+    mtp: bool,
+    backing: Backing,
 }
 
 #[cfg(windows)]
@@ -136,20 +170,17 @@ impl Qsa {
         let layers = layer_norms.len();
         assert!((paged_kv::TARGET_LAYERS..=paged_kv::TARGET_LAYERS + 1).contains(&layers));
         let index = Index::new(device, state, fp, max_seq, layers)?;
-        let readback = buffer(device, "QSA selected IDs and new KV rows", (QSA_PREFILL_BATCH * TOP * 4 + KV_BATCH_BYTES).max(layers * KV_BATCH_BYTES),
+        let readback = buffer(device, "QSA KV rows and selected IDs or argmax",
+            (QSA_PREFILL_BATCH * TOP * 4 + KV_BATCH_BYTES).max(layers * KV_BATCH_BYTES + MAX_BATCH * 4),
             Usage::MAP_READ | Usage::COPY_DST)?;
         let staging = buffer(device, "QSA reusable miss and map staging", sparse::STAGING_BYTES,
             Usage::MAP_WRITE | Usage::COPY_SRC)?;
         let gqa_op = buffer(device, "QSA GQA ops", (1 + layers) * OPS_STRIDE as usize, Usage::UNIFORM | Usage::COPY_DST)?;
-        let (hot, pools) = match GpuSlots::allocate(device, LANE_ROWS, (layers - 1) * LANE_ROWS) {
-            Ok(hot) => (hot, layers),
-            Err(e) if e.is_oom() => {
-                eprintln!("[QSA] {e}; using one shared hot pool, with MTP unchanged");
-                device.poll(wgpu::Maintain::Wait);
-                (GpuSlots::allocate(device, LANE_ROWS, 0)?, 1)
-            }
-            Err(e) => return Err(e),
-        };
+        let preferred = if std::env::var("QWEN4_QSA_RESIDENT").as_deref() == Ok("0") {
+            LANE_ROWS
+        } else { max_seq.clamp(LANE_ROWS, RESIDENT_ROWS) };
+        let (hot, hot_capacity, pools) = allocate_hot(device, preferred, layers)?;
+        let resident_map = (hot_capacity > LANE_ROWS).then(|| ResidentMap::new(device, index.candidates(), &hot.lane_map, &gqa_op));
 
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("QSA Q8 attention"), entries: &[0, 1, 2, 5, 6].map(|binding| wgpu::BindGroupLayoutEntry {
@@ -188,14 +219,21 @@ impl Qsa {
             specialized.insert(name.to_owned(), 1.0);
             specialized
         };
-        eprintln!("[QSA] max_seq={max_seq}, prefill B<={QSA_PREFILL_BATCH}, {} MiB RAM page budget, {pools} hot pool(s) of {LANE_ROWS} rows, {:.2} MiB index keys",
-            ram_budget / MIB, index.key_bytes as f64 / MIB as f64);
-        Ok(Self { max_seq, ram_budget, ram_format: ram::Format::Q8, layer_norms,
-            pages: (0..layers).map(|_| Default::default()).collect(), index, hot,
-            slots: (0..pools).map(|_| SlotTable::new(LANE_ROWS)).collect(), prefix_mapped: vec![false; layers],
+        let mut gqa_constants = constants.clone();
+        let mut dense_constants = specialize("QSA_DENSE");
+        if std::env::var_os("QWEN4_QSA_V_PREFETCH").as_deref() != Some(std::ffi::OsStr::new("0")) {
+            gqa_constants.insert("QSA_V_PREFETCH".to_owned(), 1.0);
+            dense_constants.insert("QSA_V_PREFETCH".to_owned(), 1.0);
+            eprintln!("[QSA] V prefetch enabled");
+        }
+        eprintln!("[QSA] max_seq={max_seq}, prefill B<={QSA_PREFILL_BATCH}, {} MiB KV page budget, {pools} hot pool(s) of {hot_capacity} rows, {:.2} MiB index ({:.2} MiB keys)",
+            ram_budget / MIB, index.allocated_bytes as f64 / MIB as f64, index.key_bytes as f64 / MIB as f64);
+        Ok(Self { max_seq, ram_budget, ram_format: Format::Q8, kv_backing: Backing::Ram, layer_norms,
+            pages: (0..layers).map(|_| Default::default()).collect(), index, hot, hot_capacity, resident_map,
+            slots: (0..pools).map(|_| SlotTable::new(hot_capacity)).collect(), prefix_mapped: vec![false; layers],
             new_rows, readback, staging, gqa_op,
             qk: [make(paged_kv::QK_ENTRY, &constants), make(paged_kv::QK_ENTRY, &specialize("QSA_Q4"))],
-            gqa: make("qsa_gqa", &constants), prefix_gqa: (pools == layers).then(|| make("qsa_gqa", &specialize("QSA_DENSE"))),
+            gqa: make("qsa_gqa", &gqa_constants), prefix_gqa: (pools == layers).then(|| make("qsa_gqa", &dense_constants)),
             write_group, gqa_group, traffic: Traffic::default() })
     }
 
@@ -205,6 +243,7 @@ impl Qsa {
 
     pub(super) fn reset(&mut self) {
         for pages in &mut self.pages { *pages = ram::RamPages::default(); }
+        self.kv_backing = Backing::Ram;
         for slots in &mut self.slots { slots.clear(); }
         self.prefix_mapped.fill(false);
         self.traffic = Traffic::default();
@@ -212,31 +251,80 @@ impl Qsa {
         // overwritten when closed. The raw ring is written before pooling.
     }
 
+    pub(super) fn release_files(&mut self) {
+        if self.kv_backing == Backing::File { self.reset(); }
+    }
+
     pub(super) fn admit(&mut self, end: usize, mtp: bool, allow_no_mtp: bool) -> Result<bool, String> {
-        let available = available_page_ram()?.admission_capacity();
-        let budget = self.ram_budget.min(available);
-        let Some((format, use_mtp)) = choose_ram(end, mtp, allow_no_mtp, budget) else {
-            let mtp_end = if mtp && !allow_no_mtp { end.saturating_sub(1) } else { 0 };
-            let need = ram::Format::Q4.bytes_for(end, mtp_end).div_ceil(MIB);
-            return Err(format!("QSA KV needs at least {need} MiB in Q4_0{}; {} MiB usable after policy and RAM headroom",
-                if mtp_end != 0 { " with explicit MTP" } else { "" }, budget / MIB));
-        };
+        let Admission { format, mtp: use_mtp, backing } = self.admission(end, mtp, allow_no_mtp)?;
         self.ram_format = format;
+        self.kv_backing = backing;
         for pages in &mut self.pages { pages.set_format(format); }
-        if mtp && !use_mtp { eprintln!("[QSA] RAM budget too small for MTP KV; using n-gram for this request"); }
-        if format == ram::Format::Q4 {
-            eprintln!("[QSA] RAM pressure: using Q4_0 KV for this request (compact index remains Q8_0)");
+        if backing == Backing::File {
+            let dir: std::sync::Arc<std::path::Path> = std::env::temp_dir().into();
+            for (layer, pages) in self.pages.iter_mut().enumerate() {
+                let limit = if layer < paged_kv::TARGET_LAYERS { end } else { mtp_end(end, use_mtp) };
+                pages.use_file(dir.clone(), limit);
+            }
+            eprintln!("[QSA] File-backed KV for this request at {} (lazy extents, 3 GiB disk reserve)", dir.display());
+        }
+        if mtp && !use_mtp { eprintln!("[QSA] KV budget too small for MTP; using n-gram for this request"); }
+        if format == Format::Q4 {
+            eprintln!("[QSA] Using Q4_0 KV for this request (compact index remains Q8_0)");
         }
         Ok(use_mtp)
+    }
+
+    fn admission(&self, end: usize, mtp: bool, allow_no_mtp: bool) -> Result<Admission, String> {
+        assert!(end <= self.max_seq);
+        let mode = StoreMode::from_env()?;
+        if mode == StoreMode::File && !cfg!(windows) { return Err("QSA temporary file backing is only supported on Windows".into()); }
+        let available = available_page_ram()?;
+        let memory = if mode == StoreMode::File { 0 } else { self.ram_budget.min(available.admission_capacity()) };
+        // No filesystem query on the usual short RAM-backed path.
+        if let Some(plan) = choose_store(end, mtp, false, memory, 0) { return Ok(plan); }
+        let need = Format::Q4.bytes_for(end, mtp_end(end, mtp && !allow_no_mtp));
+        let disk = (mode != StoreMode::Ram && cfg!(windows) && need <= self.ram_budget).then(|| {
+            if available.physical.min(available.commit) < RAM_HEADROOM {
+                Err(format!("less than {} MiB headroom for private working memory", RAM_HEADROOM / MIB))
+            } else {
+                ram::file_capacity(&std::env::temp_dir())
+            }
+        });
+        let file = disk.as_ref().and_then(|n| n.as_ref().ok().copied()).unwrap_or(0).min(self.ram_budget);
+        if let Some(plan) = choose_store(end, mtp, allow_no_mtp, memory, file) { return Ok(plan); }
+        let disk = match disk {
+            Some(Ok(_)) => format!("; {} MiB file-backed usable (3 GiB temporary disk reserve)", file / MIB),
+            Some(Err(e)) => format!("; file backing unavailable: {e}"),
+            None => String::new(),
+        };
+        Err(format!("QSA KV needs at least {} MiB in Q4_0{}; {} MiB RAM usable (budget {} MiB, physical {} MiB, commit {} MiB, headroom {} MiB){disk}",
+            need.div_ceil(MIB), if mtp && !allow_no_mtp { " with explicit MTP" } else { "" }, memory / MIB,
+            self.ram_budget / MIB, available.physical / MIB, available.commit / MIB, RAM_HEADROOM / MIB))
+    }
+
+    pub(super) fn probe_window(&self, mtp: bool) {
+        let end = self.max_seq;
+        match self.admission(end, mtp, true) {
+            Ok(Admission { format, mtp, backing }) => {
+                let bytes = format.bytes_for(end, mtp_end(end, mtp));
+                let format = if format == Format::Q4 { "q4_0" } else { "q8_0" };
+                let backing = if backing == Backing::File { "file" } else { "ram" };
+                eprintln!("[QSA admission] max_seq={end} admitted: format={format}, mtp={mtp}, backing={backing}, {} MiB KV pages (not allocated)", bytes.div_ceil(MIB));
+            }
+            Err(error) => eprintln!("[QSA admission] max_seq={end} rejected: {error}"),
+        }
     }
 
     pub(super) fn checkpoint(&mut self, target: usize, mtp: usize) -> Result<(), String> {
         assert!(mtp <= target && target <= self.max_seq);
         let bytes = self.ram_format.bytes_for(target, mtp);
-        if bytes > self.ram_budget { return Err("QSA KV exceeded its admitted RAM budget".into()); }
-        let fresh = bytes.saturating_sub(self.pages.iter().map(ram::RamPages::bytes).sum());
-        if fresh != 0 && fresh > available_page_ram()?.growth_capacity() {
-            return Err("Available commit fell below QSA headroom during the request; retry with a smaller window or reply limit".into());
+        if bytes > self.ram_budget { return Err("QSA KV exceeded its admitted page budget".into()); }
+        if self.kv_backing == Backing::Ram {
+            let fresh = bytes.saturating_sub(self.pages.iter().map(ram::RamPages::bytes).sum());
+            if fresh != 0 && fresh > available_page_ram()?.growth_capacity() {
+                return Err("Available commit fell below QSA headroom during the request; retry with a smaller window or QWEN4_QSA_KV_STORE=file on Windows".into());
+            }
         }
         for (layer, pages) in self.pages.iter_mut().enumerate() {
             pages.commit(if layer < paged_kv::TARGET_LAYERS { target } else { mtp })?;
@@ -245,9 +333,12 @@ impl Qsa {
     }
 
     pub(super) fn report(&self) -> QsaReport {
-        QsaReport { max_seq: self.max_seq, page_tokens: PAGE_TOKENS, hot_rows: LANE_ROWS,
+        let allocated = self.pages.iter().map(ram::RamPages::bytes).sum();
+        let (ram_bytes, file_bytes) = if self.kv_backing == Backing::File { (0, allocated) } else { (allocated, 0) };
+        QsaReport { max_seq: self.max_seq, page_tokens: PAGE_TOKENS, hot_rows: self.hot_capacity,
             hot_bytes: self.hot.rows.size() as usize, hot_pools: self.slots.len(), compact_key_bytes: self.index.key_bytes,
-            ram_bytes: self.pages.iter().map(ram::RamPages::bytes).sum(), ram_budget_bytes: self.ram_budget, ram_format: self.ram_format,
+            index_bytes: self.index.allocated_bytes,
+            ram_bytes, file_bytes, ram_budget_bytes: self.ram_budget, kv_backing: self.kv_backing, ram_format: self.ram_format,
             target_full_pages: self.pages[0].full_pages(), mtp_full_pages: self.pages.get(paged_kv::TARGET_LAYERS).map_or(0, ram::RamPages::full_pages),
             traffic: self.traffic }
     }
@@ -300,9 +391,24 @@ impl Qsa {
         self.attend(device, queue, layer, pos..pos + batch, &lanes, select)
     }
 
-    fn qk_pipeline(&self) -> &wgpu::ComputePipeline { &self.qk[usize::from(self.ram_format == ram::Format::Q4)] }
+    fn qk_pipeline(&self) -> &wgpu::ComputePipeline { &self.qk[usize::from(self.ram_format == Format::Q4)] }
 
     fn pool(&self, layer: usize) -> usize { if self.slots.len() == 1 { 0 } else { layer } }
+}
+
+fn allocate_hot(device: &wgpu::Device, preferred: usize, layers: usize) -> Result<(GpuSlots, usize, usize), GpuAllocError> {
+    let options = [(preferred, layers), (LANE_ROWS, layers), (LANE_ROWS, 1)];
+    for &(capacity, pools) in &options[usize::from(preferred == LANE_ROWS)..] {
+        match GpuSlots::allocate(device, capacity, (pools - 1) * capacity) {
+            Ok(hot) => return Ok((hot, capacity, pools)),
+            Err(e) if pools > 1 && e.is_oom() => {
+                eprintln!("[QSA] {e}; retrying with a smaller hot pool (MTP unchanged)");
+                device.poll(wgpu::Maintain::Wait);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("the final allocation returns an error or a shared pool")
 }
 
 impl GpuRunner {
@@ -334,14 +440,11 @@ impl GpuRunner {
         let cmds = if logits { &self.commands[..] } else { &self.commands[..self.head_start] };
         let ssm = if kernels.retain_ssm { self.p_dn_ssm_retain.as_ref().unwrap_or(&self.p_dn_ssm) } else { &self.p_dn_ssm };
         qsa.traffic.wide_prefill_batches += usize::from(batch > MAX_BATCH);
-        let (mut enc, prefix) = self.encode_qsa_schedule(qsa, cmds, 0, pos, batch, ssm)?;
-        if logits { enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.readback_buf, 0, (batch * 4) as u64); }
-        self.queue.submit(Some(enc.finish()));
-        if let Some((prefix, end)) = prefix { qsa.read_prefix(&self.device, prefix, end)?; }
-        Ok(if logits { self.read_argmax(batch) } else { Vec::new() })
+        let (enc, prefix) = self.encode_qsa_schedule(qsa, cmds, 0, pos, batch, ssm)?;
+        self.finish_qsa_graph(qsa, enc, prefix, if logits { batch } else { 0 })
     }
 
-    pub(super) fn run_qsa_mtp(&self, qsa: &mut Qsa, batch: usize, pos: usize, pass: MtpPass) -> Result<(), String> {
+    pub(super) fn run_qsa_mtp(&mut self, qsa: &mut Qsa, batch: usize, pos: usize, pass: MtpPass) -> Result<Vec<usize>, String> {
         let mtp = self.mtp.as_ref().unwrap();
         let (cmds, shortlist) = match pass {
             MtpPass::Cache => (&mtp.kv_commands[..], &[][..]),
@@ -352,10 +455,19 @@ impl GpuRunner {
         if !shortlist.is_empty() {
             self.encode_cmds(&mut enc.begin_compute_pass(&Default::default()), shortlist, batch as u32, &self.p_dn_ssm);
         }
-        if pass != MtpPass::Cache { enc.copy_buffer_to_buffer(&self.argmax_buf, 0, &self.readback_buf, 0, (batch * 4) as u64); }
+        self.finish_qsa_graph(qsa, enc, prefix, if pass == MtpPass::Cache { 0 } else { batch })
+    }
+
+    fn finish_qsa_graph(&mut self, qsa: &mut Qsa, mut enc: wgpu::CommandEncoder,
+        prefix: Option<(PrefixBatch, usize)>, outputs: usize) -> Result<Vec<usize>, String>
+    {
+        if outputs != 0 {
+            let (dst, offset) = prefix.map_or((&self.readback_buf, 0), |(prefix, end)| (&qsa.readback, prefix.kv_bytes(end) as u64));
+            enc.copy_buffer_to_buffer(&self.argmax_buf, 0, dst, offset, (outputs * 4) as u64);
+        }
         self.queue.submit(Some(enc.finish()));
-        if let Some((prefix, end)) = prefix { qsa.read_prefix(&self.device, prefix, end)?; }
-        Ok(())
+        if let Some((prefix, end)) = prefix { return qsa.read_prefix(&self.device, prefix, end, outputs); }
+        Ok(if outputs != 0 { self.read_argmax(outputs) } else { Vec::new() })
     }
 }
 
@@ -363,11 +475,13 @@ fn buffer(device: &wgpu::Device, label: &str, bytes: usize, usage: Usage) -> Res
     create_buffer(device, label, bytes as u64, usage)
 }
 
-fn choose_ram(end: usize, mtp: bool, allow_no_mtp: bool, budget: usize) -> Option<(ram::Format, bool)> {
-    use ram::Format::{Q4, Q8};
-    let try_mode = |enabled: bool| [Q8, Q4].into_iter().find(|&format| {
-        format.bytes_for(end, if enabled { end.saturating_sub(1) } else { 0 }) <= budget
-    }).map(|format| (format, enabled));
+fn mtp_end(end: usize, mtp: bool) -> usize { if mtp { end.saturating_sub(1) } else { 0 } }
+
+fn choose_store(end: usize, mtp: bool, allow_no_mtp: bool, memory: usize, file: usize) -> Option<Admission> {
+    let try_mode = |enabled: bool| [(Backing::Ram, memory), (Backing::File, file)].into_iter().find_map(|(backing, budget)| {
+        [Format::Q8, Format::Q4].into_iter().find(|&format| format.bytes_for(end, mtp_end(end, enabled)) <= budget)
+            .map(|format| Admission { format, mtp: enabled, backing })
+    });
     try_mode(mtp).or_else(|| if mtp && allow_no_mtp { try_mode(false) } else { None })
 }
 
@@ -381,11 +495,107 @@ mod tests {
         for entry in [paged_kv::QK_ENTRY, "qsa_gqa"] { compile(entry, &[("PAGE_WORDS", 1.0), ("QSA_WRITE", 1.0)]); }
         compile(paged_kv::QK_ENTRY, &[("PAGE_WORDS", 1.0), ("QSA_WRITE", 1.0), ("QSA_Q4", 1.0)]);
         compile("qsa_gqa", &[("PAGE_WORDS", 1.0), ("QSA_DENSE", 1.0)]);
+        compile("qsa_gqa", &[("PAGE_WORDS", 1.0), ("QSA_V_PREFETCH", 1.0)]);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU with subgroups"]
+    fn gqa_v_prefetch_preserves_fp32_on_vulkan() {
+        use super::super::BATCH_STRIDE;
+        use bytemuck::{bytes_of, cast_slice};
+        const WIDTH: usize = 16 * 256;
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..Default::default() });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default()
+        })).expect("Vulkan adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::SUBGROUP, required_limits: adapter.limits(), ..Default::default()
+        }, None)).unwrap();
+        let alloc = |bytes, usage| buffer(&device, "QSA GQA fixture", bytes, usage).unwrap();
+        let mut input = vec![0.0f32; MAX_BATCH * BATCH_STRIDE as usize];
+        let mut seed = 0x1942_7a13u32;
+        let mut draw = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % n) as i32 - (n / 2) as i32
+        };
+        for lane in input.chunks_exact_mut(BATCH_STRIDE as usize) {
+            for (off, len) in [(OFF_Q_ROT as usize, WIDTH), (OFF_QKV_ACT as usize, 2 * WIDTH)] {
+                for x in &mut lane[off..off + len] { *x = draw(255) as f32 / 128.0; }
+            }
+        }
+        let state = alloc(input.len() * 4, Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC);
+        queue.write_buffer(&state, 0, cast_slice(&input));
+        let fp = alloc(128, Usage::STORAGE);
+        let ops = alloc(OPS_STRIDE as usize, Usage::UNIFORM);
+        let qsa = Qsa::new(&device, &state, &fp, &ops, Qsa::new_rows(&device).unwrap(), RESIDENT_ROWS,
+            DEFAULT_QSA_RAM_MB * MIB, vec![[0; 2]; paged_kv::TARGET_LAYERS]).unwrap();
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("QSA GQA fixture"), source: wgpu::ShaderSource::Wgsl(shader().into()),
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None, bind_group_layouts: &[&qsa.gqa.get_bind_group_layout(0)], push_constant_ranges: &[],
+        });
+        let mut map = vec![0u32; MAX_BATCH * MAP_WORDS];
+        let slot_base = qsa.hot.rows.size() as usize / ROW_BYTES - RESIDENT_ROWS;
+        let op = LayerOp { p0: OFF_Q_ROT, p1: OFF_QKV_ACT, p2: slot_base as u32, p3: 2047, p4: OFF_ATTN_CORE, p5: 0, p6: 0, p7: 0 };
+        queue.write_buffer(&qsa.gqa_op, 0, bytes_of(&op));
+        for (i, (lane, &len)) in map.chunks_exact_mut(MAP_WORDS).zip([2019, 2048, 2050, 2051].iter()).enumerate() {
+            lane[0] = ((MAX_BATCH - 1 - i) as u32) << 16 | len as u32;
+            for (t, slot) in lane[1..1 + len].iter_mut().enumerate() { *slot = (slot_base + (t * 17 + i * 23) % RESIDENT_ROWS) as u32; }
+        }
+        queue.write_buffer(&qsa.hot.lane_map, 0, cast_slice(&map));
+        let readback = alloc(MAX_BATCH * WIDTH * 4, Usage::COPY_DST | Usage::MAP_READ);
+        let run = |dense: bool, prefetch: bool| -> Vec<u32> {
+            let constants = HashMap::from([("PAGE_WORDS".into(), 1.0), ("QSA_WRITE".into(), 1.0),
+                ("QSA_DENSE".into(), dense as u8 as f64), ("QSA_V_PREFETCH".into(), prefetch as u8 as f64)]);
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None, layout: Some(&pl), module: &module, entry_point: Some("qsa_gqa"), cache: None,
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &qsa.gqa_group, &[0]);
+                pass.dispatch_workgroups(16, MAX_BATCH as u32, 1);
+            }
+            for b in 0..MAX_BATCH {
+                let src = b * BATCH_STRIDE as usize + OFF_ATTN_CORE as usize;
+                enc.copy_buffer_to_buffer(&state, (src * 4) as u64, &readback, (b * WIDTH * 4) as u64, (WIDTH * 4) as u64);
+            }
+            queue.submit(Some(enc.finish()));
+            mapped(&device, &readback, MAX_BATCH * WIDTH * 4, wgpu::MapMode::Read).unwrap();
+            let result = cast_slice::<u8, u32>(&readback.slice(..).get_mapped_range()).to_vec();
+            readback.unmap();
+            result
+        };
+        for quant_range in [255, 16] {
+            let mut rows = vec![0u32; RESIDENT_ROWS * ROW_BYTES / 4];
+            for vector in rows.chunks_exact_mut(68) {
+                for word in &mut vector[..64] { *word = u32::from_le_bytes(std::array::from_fn(|_| draw(quant_range) as i8 as u8)); }
+                for word in &mut vector[64..] {
+                    let scales: [u16; 2] = std::array::from_fn(|_| half::f16::from_f32((draw(63) as f32 + 32.0) / 1024.0).to_bits());
+                    *word = u32::from(scales[0]) | (u32::from(scales[1]) << 16);
+                }
+            }
+            queue.write_buffer(&qsa.hot.rows, (slot_base * ROW_BYTES) as u64, cast_slice(&rows));
+            for dense in [false, true] {
+                let original = run(dense, false);
+                let tuned = run(dense, true);
+                assert!(original.iter().any(|&bits| f32::from_bits(bits).abs() > 0.001));
+                assert!(tuned.iter().all(|&bits| f32::from_bits(bits).is_finite()));
+                assert!(original == tuned, "nonidentical FP32 (dense={dense}, quant_range={quant_range})");
+            }
+        }
     }
 
     #[test]
     fn pressure_prefers_q8_then_q4_with_mtp_then_target_only() {
-        use ram::Format::{Q4, Q8};
+        use Format::{Q4, Q8};
+        let choose_ram = |end, mtp, allow_no_mtp, budget| choose_store(end, mtp, allow_no_mtp, budget, 0)
+            .map(|p| (p.format, p.mtp));
         let end = DEFAULT_QSA_SEQ;
         assert_eq!(choose_ram(end, true, true, 374 * MIB), Some((Q8, true)));
         assert_eq!(choose_ram(end, true, true, 340 * MIB), Some((Q4, true)));
@@ -393,7 +603,21 @@ mod tests {
         assert_eq!(choose_ram(end, true, false, 180 * MIB), None);
         assert_eq!(choose_ram(end, true, true, 179 * MIB), None);
         assert_eq!(choose_ram(end, false, false, 340 * MIB), Some((Q8, false)));
-        assert_eq!(choose_ram(MAX_QSA_SEQ, true, true, 4096 * MIB), Some((Q8, true)));
+        assert_eq!(choose_ram(MAX_QSA_SEQ, true, true, 4096 * MIB), Some((Q4, true)));
+        assert_eq!(choose_ram(MAX_QSA_SEQ, true, false, 3167 * MIB), None);
+        assert_eq!(choose_ram(EXPERIMENTAL_QSA_SEQ, false, false, 6144 * MIB), Some((Q4, false)));
+        assert_eq!(choose_ram(EXPERIMENTAL_QSA_SEQ, false, false, 5759 * MIB), None);
+    }
+
+    #[test]
+    fn disk_backing_only_after_memory_and_before_dropping_mtp() {
+        let plan = |format, mtp, backing| Some(Admission { format, mtp, backing });
+        assert_eq!(choose_store(DEFAULT_QSA_SEQ, true, true, 374 * MIB, 0), plan(Format::Q8, true, Backing::Ram));
+        assert_eq!(choose_store(DEFAULT_QSA_SEQ, true, true, 340 * MIB, 4096 * MIB), plan(Format::Q4, true, Backing::Ram));
+        assert_eq!(choose_store(MAX_QSA_SEQ, true, true, 3000 * MIB, 4096 * MIB), plan(Format::Q4, true, Backing::File));
+        assert_eq!(choose_store(EXPERIMENTAL_QSA_SEQ, false, false, 1020 * MIB, 6144 * MIB), plan(Format::Q4, false, Backing::File));
+        assert_eq!(choose_store(MAX_QSA_SEQ, true, false, 713 * MIB, 3167 * MIB), None);
+        assert_eq!(choose_store(EXPERIMENTAL_QSA_SEQ, false, false, 1020 * MIB, 5759 * MIB), None);
     }
 
     #[test]

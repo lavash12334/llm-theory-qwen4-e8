@@ -194,8 +194,7 @@ impl GpuRunner {
     }
 
     fn probe_mtp_step(&mut self, token: usize, pos: usize, lane: usize, head: RecursiveHead) -> usize {
-        self.run_mtp(&[token], pos, lane, MtpPass::Draft(head)).unwrap();
-        head.token(self.read_argmax(1)[0])
+        head.token(self.run_mtp(&[token], pos, lane, MtpPass::Draft(head)).unwrap()[0])
     }
 
     fn probe_head_pair(&mut self, token: usize, pos: usize) -> HeadPair {

@@ -1,6 +1,7 @@
 //! Compact text QSA index; main KV payload is not used by these kernels.
 
 pub(super) mod hot;
+pub(super) mod resident;
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +51,7 @@ pub(super) struct Index {
     #[cfg(test)]
     keys: wgpu::Buffer,
     pub(super) key_bytes: usize,
+    pub(super) allocated_bytes: usize,
     candidates: wgpu::Buffer,
     ops: wgpu::Buffer,
     ops_layer_stride: u32,
@@ -64,6 +66,10 @@ pub(super) struct Staged {
     list_stride: usize,
     selection_base: usize,
     op_offset: u32,
+}
+
+impl Staged {
+    pub(super) fn selection_layout(&self) -> (u32, u32) { (self.selection_base as u32, self.list_stride as u32) }
 }
 
 impl Index {
@@ -112,7 +118,8 @@ impl Index {
             label: Some(entry), layout: Some(&layout), module: &module, entry_point: Some(entry),
             compilation_options: Default::default(), cache: None,
         }));
-        Ok(Self { max_seq, layers, groups, half_words, #[cfg(test)] keys, key_bytes: key_words * 4,
+        let allocated_bytes = [&ring, &keys, &scores, &candidates, &ops].iter().map(|buf| buf.size() as usize).sum();
+        Ok(Self { max_seq, layers, groups, half_words, #[cfg(test)] keys, key_bytes: key_words * 4, allocated_bytes,
             candidates, ops, ops_layer_stride, bindings, pipelines })
     }
 
@@ -176,6 +183,8 @@ impl Index {
             slot += 1;
         }
     }
+
+    pub(super) fn candidates(&self) -> &wgpu::Buffer { &self.candidates }
 
     pub(super) fn copy_selected(&self, enc: &mut wgpu::CommandEncoder, staged: &Staged, dst: &wgpu::Buffer) {
         if staged.tiles == 1 {

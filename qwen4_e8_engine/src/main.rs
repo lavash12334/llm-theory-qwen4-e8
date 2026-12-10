@@ -2,11 +2,12 @@ mod draft;
 mod forward;
 mod gpu_runner;
 mod loader;
+mod sampling;
 
 use draft::{AdaptiveDraft, DraftTrace, ADAPTIVE_MAX_DEPTH};
 use forward::{AwqCalibCollector, Qwen4Runtime};
 use gpu_runner::{DecodeProfile, GpuRunner, MtpAlignedReport, MtpChainReport, PagedKvReport, QsaReport, RecursiveHead,
-    RoutingStats, VerifierKernel, VerifierKernels, DEFAULT_MAX_SEQ, DEFAULT_QSA_RAM_MB, DEFAULT_QSA_SEQ, MAX_BATCH,
+    RoutingStats, VerifierKernel, VerifierKernels, DEFAULT_MAX_SEQ, DEFAULT_QSA_RAM_MB, DEFAULT_QSA_SEQ, EXPERIMENTAL_QSA_SEQ, MAX_BATCH,
     MAX_DENSE_SEQ, MAX_QSA_SEQ, STOP_TOKENS};
 use loader::{LoadedModel, StartupUpload};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -27,6 +28,12 @@ struct ServeRequest {
     stream: bool,
     #[serde(default)]
     profile_decode: bool,
+    #[serde(default)]
+    dump_hidden: bool,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    repeat_penalty: Option<f64>,
+    seed: Option<u64>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -85,6 +92,8 @@ struct ServeResponse {
     paged_kv: Option<PagedKvReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     qsa: Option<QsaReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hidden_last: Option<Vec<f32>>,
 }
 
 // Only --bench-decode-kernels reads or returns the per-request selector.
@@ -204,12 +213,77 @@ fn send_committed(out: &mut dyn Write, tokens: &[usize], max_seq: Option<usize>)
     write_jsonl(out, &ServeChunk { event: "tokens", tokens, max_seq }).map_err(|e| e.to_string())
 }
 
+fn serve_prefill(rt: &mut GpuRunner, tokens: &[usize], mtp: bool, dump_hidden: bool) -> Result<(usize, usize, Option<Vec<f32>>), String> {
+    let mut pos = 0;
+    loop {
+        let end = prefill_end(pos, tokens.len(), rt.prefill_batch_limit());
+        let last = end == tokens.len();
+        let chunk = &tokens[pos..end];
+        let preds = rt.prefill_batch_gpu(chunk, pos, last)?;
+        let lane = chunk.len() - 1;
+        let hidden = if last && dump_hidden { Some(rt.read_prefill_hidden(lane)?) } else { None };
+        if mtp {
+            // Row t of the draft cache sees target hidden[t] and input token[t+1].
+            rt.mtp_cache_gpu(&tokens[pos + 1..(end + 1).min(tokens.len())], pos, 0)?;
+        }
+        rt.checkpoint_paged_kv(end)?;
+        if last { return Ok((preds[lane], lane, hidden)); }
+        pos = end;
+    }
+}
+
+fn serve_sampled(rt: &mut GpuRunner, req: ServeRequest, config: sampling::Config, out: &mut dyn Write,
+    max_new: usize, max_seq: Option<usize>, kv_host: bool) -> Result<ServeResponse, String>
+{
+    let vocab = rt.model.index.tensors["lm_head.weight"].shape[0];
+    if req.tokens.iter().any(|&id| id >= vocab) { return Err("Prompt token outside the sampling vocabulary".into()); }
+    let t0 = Instant::now();
+    rt.reset_state();
+    rt.admit_qsa(req.tokens.len() + max_new, false, false)?;
+    let (_, lane, hidden_last) = serve_prefill(rt, &req.tokens, false, req.dump_hidden)?;
+    let mut generated = Vec::with_capacity(max_new);
+    let mut stats = DecodeStats::default();
+    if max_new > 0 {
+        let mut sampler = sampling::Sampler::new(config, vocab, &req.tokens);
+        let readback = rt.sampling_readback(vocab)?;
+        let mut next = rt.with_logits(lane, &readback, |logits| sampler.draw(logits))?;
+        if req.stream { send_committed(out, &[next], max_seq)?; }
+        let t_dec = Instant::now();
+        let mut pos = req.tokens.len();
+        loop {
+            sampler.observe(next);
+            generated.push(next);
+            if is_stop(next) || generated.len() == max_new { break; }
+            // Sampling uses only the target. Never accept a greedy MTP or
+            // n-gram proposal against a different probability distribution.
+            rt.prefill_batch_gpu(&[next], pos, true)?;
+            next = rt.with_logits(0, &readback, |logits| sampler.draw(logits))?;
+            pos += 1;
+            stats.verify_cycles += 1;
+            rt.checkpoint_paged_kv(pos)?;
+            if req.stream { send_committed(out, &[next], None)?; }
+        }
+        stats.ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    }
+    let paged_kv = rt.finish_paged_kv()?;
+    let qsa = rt.qsa_report();
+    Ok(ServeResponse {
+        generated_tokens: generated, elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, max_seq, decode: Some(stats),
+        kv_location: if paged_kv.is_some() || qsa.is_some() { Some("gpu+host") } else { kv_host.then_some("host") },
+        paged_kv, qsa, hidden_last,
+    })
+}
+
 fn serve_gpu(rt: &mut GpuRunner, req: ServeRequest, out: &mut dyn Write, kv_host: bool, bench_kernel: Option<VerifierKernel>, tuning: ServeTuning) -> Result<ServeResponse, String> {
     let vocab = rt.model.index.tensors["model.language_model.embed_tokens.weight"].shape[0];
     let max_new = req.generation_budget(rt.max_seq())?;
     let max_seq = (rt.max_seq() != DEFAULT_MAX_SEQ).then_some(rt.max_seq());
     if req.tokens.iter().any(|&id| id >= vocab) {
         return Err(format!("Input token ID is outside vocabulary (size {vocab})"));
+    }
+    if let Some(config) = sampling::Config::from_options(req.temperature, req.top_p, req.repeat_penalty, req.seed)? {
+        if bench_kernel.is_some() || req.profile_decode { return Err("Sampling requires ordinary GPU --serve without decode profiling".into()); }
+        return serve_sampled(rt, req, config, out, max_new, max_seq, kv_host);
     }
     let mtp_depth = req.effective_mtp_depth()?;
     if req.speculation == Speculation::Mtp && !rt.has_mtp() {
@@ -237,19 +311,7 @@ fn serve_gpu(rt: &mut GpuRunner, req: ServeRequest, out: &mut dyn Write, kv_host
     mtp_active = admitted_mtp;
 
     let prompt_len = req.tokens.len();
-    let mut pos = 0;
-    let (mut next_tok, mut last_lane) = loop {
-        let end = prefill_end(pos, prompt_len, rt.prefill_batch_limit());
-        let chunk = &req.tokens[pos..end];
-        let preds = rt.prefill_batch_gpu(chunk, pos, end == prompt_len)?;
-        if mtp_active {
-            // Row t of the draft cache sees target hidden[t] and input token[t+1].
-            rt.mtp_cache_gpu(&req.tokens[pos + 1..(end + 1).min(prompt_len)], pos, 0)?;
-        }
-        rt.checkpoint_paged_kv(end)?;
-        if end == prompt_len { break (*preds.last().unwrap(), chunk.len() - 1); }
-        pos = end;
-    };
+    let (mut next_tok, mut last_lane, hidden_last) = serve_prefill(rt, &req.tokens, mtp_active, req.dump_hidden)?;
     // This prediction comes from target prefill, before any speculative work.
     let mut sent = 0;
     if req.stream && max_new > 0 {
@@ -389,7 +451,7 @@ fn serve_gpu(rt: &mut GpuRunner, req: ServeRequest, out: &mut dyn Write, kv_host
     Ok(ServeResponse {
         generated_tokens: generated, elapsed_ms, max_seq, decode: Some(stats),
         kv_location: if paged_kv.is_some() || qsa.is_some() { Some("gpu+host") } else { kv_host.then_some("host") },
-        paged_kv, qsa,
+        paged_kv, qsa, hidden_last,
     })
 }
 
@@ -534,13 +596,27 @@ mod serve_tests {
         }
         assert_eq!(parse_max_seq(Some("512"), false), Ok(DEFAULT_MAX_SEQ));
         assert_eq!(parse_max_seq(Some("2048"), false), Ok(MAX_DENSE_SEQ));
-        assert_eq!(parse_max_seq(Some("131072"), true), Ok(MAX_QSA_SEQ));
-        for bad in [Some("2048"), Some("131073"), Some("1048576")] { assert!(parse_max_seq(bad, true).is_err()); }
+        assert_eq!(parse_max_seq(Some("131072"), true), Ok(131072));
+        assert_eq!(parse_max_seq(Some("524288"), true), Ok(MAX_QSA_SEQ));
+        assert_eq!(parse_max_seq(Some("1048576"), true), Ok(EXPERIMENTAL_QSA_SEQ));
+        for bad in [Some("2048"), Some("524289"), Some("1048575"), Some("1048577")] { assert!(parse_max_seq(bad, true).is_err()); }
         let mut req: ServeRequest = serde_json::from_str(r#"{"tokens":[9],"max_new_tokens":64}"#).unwrap();
         req.tokens.resize(513, 9);
         assert!(req.generation_budget(DEFAULT_MAX_SEQ).is_err());
         assert_eq!(req.generation_budget(515), Ok(2));
         assert_eq!(req.generation_budget(513), Ok(0));
+    }
+
+    #[test]
+    fn hidden_capture_is_opt_in_and_only_in_the_final_response() {
+        assert!(!serde_json::from_str::<ServeRequest>(r#"{"tokens":[9]}"#).unwrap().dump_hidden);
+        assert!(serde_json::from_str::<ServeRequest>(r#"{"tokens":[9],"dump_hidden":true}"#).unwrap().dump_hidden);
+        let mut response = ServeResponse { generated_tokens: Vec::new(), elapsed_ms: 0.0, max_seq: None,
+            decode: None, kv_location: None, paged_kv: None, qsa: None, hidden_last: None };
+        assert!(serde_json::to_value(&response).unwrap().get("hidden_last").is_none());
+        response.hidden_last = Some(vec![0.5; 2048]);
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(value["hidden_last"].as_array().unwrap().len(), 2048);
     }
 
     #[test]
@@ -621,11 +697,13 @@ fn argmax(v: &[f32]) -> usize {
 
 fn parse_max_seq(value: Option<&str>, qsa: bool) -> Result<usize, String> {
     let range = if qsa { MAX_DENSE_SEQ + 1..=MAX_QSA_SEQ } else { 1..=MAX_DENSE_SEQ };
+    let experimental = if qsa { format!(" (or {EXPERIMENTAL_QSA_SEQ} experimentally without MTP)") } else { String::new() };
     let max_seq = value.and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0)
-        .ok_or_else(|| format!("--max-seq expects an integer in {range:?}"))?;
+        .ok_or_else(|| format!("--max-seq expects an integer in {range:?}{experimental}"))?;
+    if qsa && max_seq == EXPERIMENTAL_QSA_SEQ { return Ok(max_seq); }
     if !range.contains(&max_seq) {
-        let hint = if !qsa && max_seq <= MAX_QSA_SEQ { "; enable --qsa for a larger context" } else { "" };
-        return Err(format!("--max-seq must be in {range:?}{hint}"));
+        let hint = if !qsa && (max_seq <= MAX_QSA_SEQ || max_seq == EXPERIMENTAL_QSA_SEQ) { "; enable --qsa for a larger context" } else { "" };
+        return Err(format!("--max-seq must be in {range:?}{experimental}{hint}"));
     }
     Ok(max_seq)
 }
@@ -648,6 +726,7 @@ fn main() {
     let mut enable_mtp = true;
     let mut kv_host = false;
     let mut qsa = false;
+    let mut qsa_probe_window = false;
     let mut ram_budget_mb = None;
     let mut requested_max_seq = None;
     let mut dump_awq_calib: Option<PathBuf> = None;
@@ -659,8 +738,10 @@ fn main() {
             "--help" | "-h" => {
                 println!("Usage: qwen4_e8_engine --serve [--model-dir DIR] [--no-mtp] [--max-seq N] [--kv-host | --qsa]\n\
                           --max-seq N        Prompt + reply limit (default {DEFAULT_MAX_SEQ}, dense max {MAX_DENSE_SEQ})\n\
-                          --qsa              Experimental sparse KV with RAM pages (default {DEFAULT_QSA_SEQ}, max {MAX_QSA_SEQ})\n\
+                          --qsa              Sparse KV with RAM or temporary file pages (default {DEFAULT_QSA_SEQ}, max {MAX_QSA_SEQ})\n\
+                          --max-seq {EXPERIMENTAL_QSA_SEQ} Experimental QSA window; disables MTP and needs a larger KV budget\n\
                           --ram-budget-mb N  QSA page budget in MiB (default {DEFAULT_QSA_RAM_MB}); Q4_0 under pressure\n\
+                          --qsa-probe-window Log full-window KV admission at startup, without allocating KV pages\n\
                           --kv-host          Legacy host-visible FP32 cache, only at or below {DEFAULT_MAX_SEQ}\n\
                           JSONL requests default to adaptive speculation (up to two drafts)");
                 return;
@@ -713,6 +794,10 @@ fn main() {
                 qsa = true;
                 i += 1;
             }
+            "--qsa-probe-window" => {
+                qsa_probe_window = true;
+                i += 1;
+            }
             "--ram-budget-mb" => {
                 ram_budget_mb = Some(args.get(i + 1).and_then(|s| s.parse::<usize>().ok())
                     .filter(|&n| n > 0 && n.checked_mul(1024 * 1024).is_some()).unwrap_or_else(|| {
@@ -760,8 +845,8 @@ fn main() {
         eprintln!("--max-seq and --qsa require ordinary GPU --serve mode");
         std::process::exit(2);
     }
-    if qsa && (kv_host || profile_decode) || !qsa && ram_budget_mb.is_some() {
-        eprintln!("--qsa is incompatible with --kv-host and --profile-decode; --ram-budget-mb requires --qsa");
+    if qsa && (kv_host || profile_decode) || !qsa && (ram_budget_mb.is_some() || qsa_probe_window) {
+        eprintln!("--qsa is incompatible with --kv-host and --profile-decode; --ram-budget-mb and --qsa-probe-window require --qsa");
         std::process::exit(2);
     }
     let qsa_budget = qsa.then(|| ram_budget_mb.unwrap_or(DEFAULT_QSA_RAM_MB) * 1024 * 1024);
@@ -770,6 +855,10 @@ fn main() {
         None if qsa => DEFAULT_QSA_SEQ,
         None => DEFAULT_MAX_SEQ,
     };
+    if max_seq == EXPERIMENTAL_QSA_SEQ {
+        eprintln!("[QSA] Experimental 1M window: MTP disabled before weight loading; full admission depends on host backing capacity");
+        enable_mtp = false;
+    }
     if kv_host && max_seq > DEFAULT_MAX_SEQ {
         eprintln!("--kv-host is only for FP32 at or below {DEFAULT_MAX_SEQ}; expanded Q8 pages already have RAM backing");
         std::process::exit(2);
@@ -841,7 +930,7 @@ fn main() {
             label: Some("rx6800_device"),
             required_features: req_features,
             required_limits: adapter_limits.clone(),
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints: if qsa { wgpu::MemoryHints::MemoryUsage } else { wgpu::MemoryHints::Performance },
         },
         None,
     ))
@@ -870,6 +959,7 @@ fn main() {
     if (serve || bench_oracle || bench_mtp) && dump_awq_calib.is_none() {
         let mut gpu_rt = GpuRunner::new(model, device, queue, bin_path, upload, enable_mtp, trace_routing, max_seq, kv_host, qsa_budget, bench_mtp)
             .unwrap_or_else(|e| startup_error("GpuRunner", e));
+        if qsa_probe_window { gpu_rt.probe_qsa_window(); }
         if bench_mtp {
             jsonl_loop(|req, out| bench_mtp_gpu(&mut gpu_rt, req, out));
         } else if bench_oracle {
@@ -882,7 +972,11 @@ fn main() {
                 Ok(KernelBenchResponse { response, verify_kernel })
             });
         } else {
-            jsonl_loop(|req, out| serve_gpu(&mut gpu_rt, req, out, kv_host, None, ServeTuning::default()));
+            jsonl_loop(|req, out| {
+                let result = serve_gpu(&mut gpu_rt, req, out, kv_host, None, ServeTuning::default());
+                gpu_rt.release_qsa_files();
+                result
+            });
         }
         return;
     }
@@ -912,6 +1006,10 @@ fn main() {
                     continue;
                 }
             };
+            if req.dump_hidden {
+                if write_jsonl(&mut stdout, &serde_json::json!({"error": "dump_hidden requires GPU --serve"})).is_err() { return; }
+                continue;
+            }
             runtime.reset_state();
             let t0 = Instant::now();
             let mut last_logits = Vec::new();
@@ -942,6 +1040,7 @@ fn main() {
                 kv_location: None,
                 paged_kv: None,
                 qsa: None,
+                hidden_last: None,
             };
             writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
             stdout.flush().unwrap();

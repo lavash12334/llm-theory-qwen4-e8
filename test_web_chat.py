@@ -288,7 +288,7 @@ class EngineTests(unittest.TestCase):
     def test_context_options_reject_unsupported_combinations(self):
         exe = Path("qwen4_e8_engine.exe")
         self.assertEqual(Engine(exe, ROOT, qsa=True).context, 32768)
-        for opts in ({"max_seq": 2049}, {"max_seq": 2048, "qsa": True}, {"max_seq": 131073, "qsa": True},
+        for opts in ({"max_seq": 2049}, {"max_seq": 2048, "qsa": True}, {"max_seq": 1048577, "qsa": True},
                      {"ram_budget_mb": 2048}, {"qsa": True, "ram_budget_mb": 0}):
             with self.subTest(opts=opts), self.assertRaises(ValueError):
                 Engine(exe, ROOT, **opts)

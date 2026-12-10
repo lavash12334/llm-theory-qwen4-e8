@@ -15,6 +15,7 @@ fn qsa_shaders_compile_without_a_gpu() {
     let compile = shader_compiler(SHADER);
     for entry in ENTRIES { compile(entry, &[]); }
     shader_compiler(hot::SHADER)(hot::ENTRY, &[]);
+    shader_compiler(resident::SHADER)(resident::ENTRY, &[]);
 }
 
 #[derive(Deserialize)]
@@ -270,6 +271,71 @@ fn scatter_pass(device: &wgpu::Device, queue: &wgpu::Queue) {
 }
 
 #[test]
+#[ignore = "requires a Vulkan GPU with subgroups"]
+fn resident_map_on_vulkan() {
+    use crate::gpu_runner::LayerOp;
+    use hot::MAP_WORDS;
+    use resident::RESIDENT_ROWS;
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::VULKAN, ..Default::default() });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default()
+    })).expect("Vulkan adapter");
+    eprintln!("QSA resident fixture on {}", adapter.get_info().name);
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::SUBGROUP, required_limits: adapter.limits(), ..Default::default()
+    }, None)).unwrap();
+    let state = buffer(&device, QSA_PREFILL_BATCH * BATCH_STRIDE as usize, Usage::STORAGE | Usage::COPY_DST);
+    let norms = buffer(&device, DIM, Usage::STORAGE);
+    let index = Index::new(&device, &state, &norms, 8192, 2).unwrap();
+    let slots = hot::GpuSlots::allocate(&device, RESIDENT_ROWS, RESIDENT_ROWS).unwrap();
+    let ops = buffer(&device, 2 * OPS_STRIDE as usize / 4, Usage::UNIFORM | Usage::COPY_DST);
+    let maps = resident::ResidentMap::new(&device, index.candidates(), &slots.lane_map, &ops);
+    let pitch = TOP + MAP_WORDS;
+    let readback = buffer(&device, QSA_PREFILL_BATCH * pitch, Usage::MAP_READ | Usage::COPY_DST);
+    let score = |g: usize, b: usize| ((g * 1237 ^ (g >> 3) ^ b * 381) % 61) as u32;
+    let mut keys = vec![0u32; RESIDENT_ROWS / GROUP * KEY_WORDS];
+    for (g, key) in keys.chunks_exact_mut(KEY_WORDS).enumerate() {
+        key[0] = score(g, 0) | (score(g, 1) << 8);
+        key[32] = 0x3c00; // unit scale, including exact score ties
+    }
+    queue.write_buffer(&index.keys, (index.groups * KEY_WORDS * 4) as u64, cast_slice(&keys));
+    for lane in 0..QSA_PREFILL_BATCH {
+        let offset = lane * BATCH_STRIDE as usize + INPUT + lane % 2;
+        queue.write_buffer(&state, (offset * 4) as u64, bytes_of(&1.0f32));
+    }
+    for (pos, batch) in [(2048, 4), (2050, 4), (3072, 16), (4080, 16), (4095, 1)] {
+        let selected = index.stage(&queue, 1, pos, batch, INPUT as u32, [0, DIM as u32]);
+        let (base, stride) = selected.selection_layout();
+        queue.write_buffer(&ops, OPS_STRIDE, bytes_of(&LayerOp {
+            p0: 0, p1: 0, p2: RESIDENT_ROWS as u32, p3: pos as u32, p4: 0, p5: base, p6: stride, p7: 0,
+        }));
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            index.score(&mut pass, &selected);
+            index.select(&mut pass, &selected);
+        }
+        maps.dispatch(&mut enc.begin_compute_pass(&Default::default()), OPS_STRIDE as u32, batch as u32);
+        index.copy_selected(&mut enc, &selected, &readback);
+        copy(&mut enc, &slots.lane_map, 0, &readback, batch * TOP, batch * MAP_WORDS);
+        queue.submit(Some(enc.finish()));
+        let actual: Vec<u32> = read(&device, &readback, batch * pitch);
+        for lane in 0..batch {
+            let visible = pos + lane + 1;
+            let picks = &actual[lane * TOP..][..TOP];
+            let mut ranked: Vec<_> = (0..visible / GROUP).collect();
+            ranked.sort_unstable_by_key(|&g| (std::cmp::Reverse(score(g, lane % 2)), g));
+            assert_eq!(picks, ranked[..TOP].iter().map(|&g| g as u32).collect::<Vec<_>>(), "{visible} ranked IDs");
+            let rows = selected_rows(picks, visible).unwrap();
+            let map = &actual[batch * TOP + lane * MAP_WORDS..];
+            assert_eq!(map[0], ((lane as u32) << 16) | rows.len() as u32, "{visible} lane header");
+            let expected: Vec<_> = rows.iter().map(|row| (RESIDENT_ROWS + row) as u32).collect();
+            assert_eq!(&map[1..1 + rows.len()], expected, "{visible} causal slot order");
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires exclusive access to a Vulkan GPU with subgroups and the pinned Python oracle"]
 fn qsa_index_and_hot_slots_on_vulkan() {
     let reference: Oracle = serde_json::from_reader(std::fs::File::open(std::env::var_os("QWEN4_QSA_ORACLE").unwrap()).unwrap()).unwrap();
@@ -283,6 +349,8 @@ fn qsa_index_and_hot_slots_on_vulkan() {
     let norm: Vec<_> = reference.q_norm.iter().chain(&reference.k_norm).map(|&x| f16::from_f32(x).to_bits()).collect();
     let norms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: cast_slice(&norm), usage: Usage::STORAGE });
     oracle_pass(&device, &queue, &state, &norms, &reference);
-    for len in [32768, 131072] { tiled_pass(&device, &queue, &state, &norms, len); }
+    for len in [32768, 131072, crate::gpu_runner::MAX_QSA_SEQ, crate::gpu_runner::EXPERIMENTAL_QSA_SEQ] {
+        tiled_pass(&device, &queue, &state, &norms, len);
+    }
     scatter_pass(&device, &queue);
 }

@@ -156,7 +156,9 @@ impl GpuSlots {
         let rows = buffer("QSA active KV pool", (capacity + extra_rows) * ROW_WORDS,
             Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST)?;
         let lane_map = buffer("QSA selected slot list", QSA_PREFILL_BATCH * MAP_WORDS, Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST)?;
-        let upload_words = capacity * (1 + ROW_WORDS);
+        // Cold fallback dispatches still pin at most one LANE_ROWS-sized
+        // union, regardless of the size of a dedicated resident pool.
+        let upload_words = capacity.min(LANE_ROWS) * (1 + ROW_WORDS);
         let upload = buffer("QSA miss upload", upload_words, Usage::STORAGE | Usage::COPY_DST)?;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("QSA scatter"), source: wgpu::ShaderSource::Wgsl(SHADER.into()),

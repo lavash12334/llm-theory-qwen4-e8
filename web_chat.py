@@ -24,7 +24,7 @@ ASSETS = ROOT / "web_chat"
 CONTEXT = 512  # Default and legacy JSONL fallback.
 DENSE_MAX_CONTEXT = 2048
 QSA_DEFAULT_CONTEXT = 32768
-QSA_MAX_CONTEXT = 131072
+QSA_MAX_CONTEXT = 1048576
 STOP_IDS = frozenset((248044, 248046))
 RESERVES = (96, 192, 288)
 DEFAULT_RESERVE = 192
@@ -630,7 +630,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                 new_ctx = None
                 if "context" in data:
                     c = data["context"]
-                    if type(c) is not int or c not in (512, 2048, 32768, 131072):
+                    if type(c) is not int or c not in (512, 2048, 32768, 131072, 524288, 1048576):
                         raise ChatError("Неподдерживаемый размер контекста.", 422)
                     new_ctx = c
                 chat.engine.configure(model_dir=new_model, context=new_ctx)

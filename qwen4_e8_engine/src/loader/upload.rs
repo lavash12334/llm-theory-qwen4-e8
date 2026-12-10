@@ -63,12 +63,41 @@ pub(crate) struct GpuAllocError {
 }
 
 impl GpuAllocError {
-    pub(crate) fn is_oom(&self) -> bool { matches!(self.source, wgpu::Error::OutOfMemory { .. }) }
+    pub(crate) fn is_oom(&self) -> bool {
+        use wgpu::core::{device::DeviceError, resource::CreateBufferError};
+        use std::error::Error;
+        if matches!(self.source, wgpu::Error::OutOfMemory { .. }) { return true; }
+        // wgpu 24 can report a Vulkan allocation failure as Validation
+        // wrapping a core CreateBufferError. Do not retry real validation errors.
+        let mut source = self.source.source();
+        while let Some(error) = source {
+            if matches!(error.downcast_ref::<CreateBufferError>(), Some(CreateBufferError::Device(DeviceError::OutOfMemory)))
+                || matches!(error.downcast_ref::<DeviceError>(), Some(DeviceError::OutOfMemory)) { return true; }
+            source = error.source();
+        }
+        false
+    }
 }
 
 impl std::fmt::Display for GpuAllocError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Cannot allocate {} ({} bytes): {}", self.label, self.size, self.source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::core::{device::DeviceError, error::ContextError, resource::CreateBufferError};
+
+    #[test]
+    fn scoped_allocation_distinguishes_wrapped_oom_from_validation_errors() {
+        let wrapped = |error: CreateBufferError| GpuAllocError { label: "test".into(), size: 16,
+            source: wgpu::Error::Validation { description: String::new(), source: Box::new(ContextError {
+                fn_ident: "Device::create_buffer", label: "test".into(), source: Box::new(error),
+            }) } };
+        assert!(wrapped(CreateBufferError::Device(DeviceError::OutOfMemory)).is_oom());
+        assert!(!wrapped(CreateBufferError::MaxBufferSize { requested: 16, maximum: 8 }).is_oom());
     }
 }
 
