@@ -6,12 +6,14 @@ mod paged_kv;
 mod qsa;
 mod qsa_index;
 mod routing;
+mod serve_prefix;
 mod timing;
 
 pub(crate) use routing::RoutingStats;
 pub(crate) use mtp_probe::{MtpAlignedReport, MtpChainReport};
 pub(crate) use paged_kv::{PagedKvReport, MAX_DENSE_SEQ};
 pub(crate) use qsa::{QsaReport, DEFAULT_QSA_RAM_MB, DEFAULT_QSA_SEQ, EXPERIMENTAL_QSA_SEQ, MAX_QSA_SEQ};
+pub(crate) use serve_prefix::PrefixCache;
 pub(crate) use timing::decode::DecodeProfile;
 use routing::{RoutingProbe, ROUTE_WORDS, TARGET_LAYERS};
 

@@ -477,5 +477,40 @@ class LocalTokenizerTests(unittest.TestCase):
         self.assertEqual(reply["answer"], text)
 
 
+class ToolCallingTests(unittest.TestCase):
+    def test_tool_loop_executes_safe_tool_and_resumes_generation(self):
+        from tempfile import TemporaryDirectory
+        import chat_tools
+
+        tok = ToyTokenizer()
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "note.txt").write_text("secret_value=42\n", encoding="utf-8")
+            self.assertIn("secret_value=42", chat_tools.execute_tool("read_file", {"path": "note.txt"}, workspace=tmp_path))
+
+        tool_seq = tok.tokenize_segment(
+            "<tool_call>\n<function=list_dir>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>",
+            allow_special=True,
+        ) + [248046]
+        final_seq = tok.tokenize_segment("done", allow_special=True) + [248046]
+
+        class TwoRoundEngine(FakeEngine):
+            def __init__(self):
+                super().__init__(context=32768)
+
+            def generate(self, tokens, max_new_tokens, *, kv_host=False, on_tokens=None):
+                self.reply = tool_seq if len(self.calls) == 0 else final_seq
+                return super().generate(tokens, max_new_tokens, kv_host=kv_host, on_tokens=on_tokens)
+
+        chat = Chat(tok, TwoRoundEngine())
+        events = []
+        reply = chat.generate({"message": "check dir", "tools": True}, on_update=events.append)
+        self.assertEqual(reply["answer"], "done")
+        self.assertEqual(len(reply["tool_events"]), 1)
+        self.assertEqual(reply["tool_events"][0]["name"], "list_dir")
+        self.assertTrue(any(e.get("event") == "tool_call" for e in events))
+        self.assertTrue(any(e.get("event") == "tool_result" for e in events))
+
+
 if __name__ == "__main__":
     unittest.main()

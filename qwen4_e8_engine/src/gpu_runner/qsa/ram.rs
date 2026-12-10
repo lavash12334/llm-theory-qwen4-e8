@@ -157,6 +157,18 @@ impl RamPages {
         Ok(())
     }
 
+    pub(super) fn truncate_ram(&mut self, end: usize) -> bool {
+        if end > self.committed { return false; }
+        match &mut self.storage {
+            Storage::Ram(pages) => pages.truncate(end.div_ceil(PAGE_TOKENS)),
+            #[cfg(windows)]
+            Storage::File(_) => return false,
+        }
+        self.committed = end;
+        self.tentative = 0;
+        true
+    }
+
     pub(super) fn bytes(&self) -> usize {
         match &self.storage {
             Storage::Ram(pages) => pages.len() * self.format.page_bytes(),
@@ -215,6 +227,31 @@ mod tests {
         let mut bytes = [0; ROW_BYTES];
         kv.copy_row(pos, &mut bytes)?;
         Ok(bytes)
+    }
+
+    #[test]
+    fn ram_rewind_hides_partial_page_and_tentative_suffix() {
+        for format in [Format::Q8, Format::Q4] {
+            let mut kv = RamPages::default();
+            kv.set_format(format);
+            let old = [3; QSA_PREFILL_BATCH * ROW_BYTES];
+            for pos in (0..130).step_by(QSA_PREFILL_BATCH) {
+                let end = (pos + QSA_PREFILL_BATCH).min(130);
+                kv.stage(pos, &old[..(end - pos) * ROW_BYTES]).unwrap();
+                kv.commit(end).unwrap();
+            }
+            kv.stage(130, &[7; ROW_BYTES]).unwrap();
+            assert!(!kv.truncate_ram(131)); // Not committed.
+            assert!(kv.truncate_ram(65));
+            assert_eq!(kv.bytes(), 2 * format.page_bytes());
+            assert_eq!(row(&kv, 64).unwrap(), [3; ROW_BYTES]);
+            assert!(row(&kv, 65).is_err());
+            assert!(row(&kv, 130).is_err());
+            kv.stage(65, &[5; ROW_BYTES]).unwrap();
+            kv.commit(66).unwrap();
+            assert_eq!(row(&kv, 65).unwrap(), [5; ROW_BYTES]);
+            assert!(row(&kv, 66).is_err());
+        }
     }
 
     #[test]

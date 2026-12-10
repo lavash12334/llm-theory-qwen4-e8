@@ -11,13 +11,15 @@ import queue
 import subprocess
 import sys
 import threading
+import uuid
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from chat_runner import CHAT_SPECULATION_MODES, DEFAULT_CHAT_SPECULATION, chat_engine_env, resolve_engine
-from encoding_qwen4 import Qwen4ChatEncoder, THINK_O, THINK_C, TOOL_CALL_O
+from chat_tools import RISKY_TOOLS, TOOLS_SCHEMA, execute_tool
+from encoding_qwen4 import Qwen4ChatEncoder, THINK_O, THINK_C, TOOL_CALL_O, parse_assistant_response_ids
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "web_chat"
@@ -31,9 +33,13 @@ DEFAULT_RESERVE = 192
 REASONING_EFFORTS = ("off", "low", "high", "xhigh")
 MEMORY_TOKENS = 1024
 HISTORY_LIMIT = 32
-ANSWER_LIMIT = 16_384
+ANSWER_LIMIT = 65_536
+MAX_TOOL_ROUNDS = 8
 TEXT_LIMIT = 24_000
 MAX_BODY = 512 * 1024
+
+_APPROVAL_LOCK = threading.Lock()
+_PENDING_APPROVALS: dict[str, list] = {}  # id -> [threading.Event, bool]
 
 
 class ChatError(Exception):
@@ -158,8 +164,14 @@ class Chat:
             system += "\n\nФакты, которые нужно помнить:\n" + memory
         first = {"role": "system", "content": system}
         last = {"role": "user", "content": question}
+        use_tools = bool(data.get("tools", False))
+        if use_tools and context <= DENSE_MAX_CONTEXT:
+            raise ChatError("Инструменты требуют окно контекста 32k или больше. Переключи окно в боковой панели.")
+        extra_msgs = data.get("_extra_messages") or []
         opts = {"add_generation_prompt": True, "reasoning_effort": effort}
-        base = self.encoder.render_tokens([first, last], **opts)
+        if use_tools:
+            opts["tools"] = TOOLS_SCHEMA
+        base = self.encoder.render_tokens([first, last, *extra_msgs], **opts)
         if not prior and len(base) >= context:
             raise ChatError(
                 f"Даже без истории запрос занимает {len(base)} из {context} токенов. Сократи его, чтобы осталось место для ответа.",
@@ -204,7 +216,7 @@ class Chat:
         if not shortened_question:
             # Add the newest complete pairs first. Never drop only half a turn
             # or skip over a newer turn to squeeze an earlier one in.
-            messages = [last]
+            messages = [last, *extra_msgs]
             for pair in reversed(pairs):
                 messages[0:0] = pair
                 candidate = self.encoder.render_tokens([first, *messages], **opts) + suffix
@@ -234,7 +246,69 @@ class Chat:
         end = next((i for i in range(start, len(ids)) if ids[i] == self.tool_open), len(ids))
         return self.tok.decode(ids[start:end]), reasoning, False
 
-    def generate(self, data: dict, on_update=None) -> dict:
+    def generate(self, data: dict, on_update=None, approval_fn=None) -> dict:
+        use_tools = bool(data.get("tools", False))
+        auto_approve = bool(data.get("auto_approve", False))
+        if not use_tools:
+            return self._generate_once(data, on_update=on_update)
+
+        extra_messages: list[dict] = []
+        tool_events: list[dict] = []
+        total_generated = 0
+        total_elapsed = 0.0
+        last_reply = None
+
+        for round_idx in range(MAX_TOOL_ROUNDS):
+            round_data = {**data, "_extra_messages": extra_messages}
+            last_reply = self._generate_once(round_data, on_update=on_update, parse_tools=True)
+            total_generated += last_reply.get("generated_tokens", 0)
+            total_elapsed += float(last_reply.get("elapsed_ms") or 0.0)
+            calls = last_reply.pop("_tool_calls", [])
+            if not calls:
+                break
+
+            assistant_msg = {"role": "assistant", "content": last_reply.get("answer") or "", "tool_calls": calls}
+            if last_reply.get("reasoning"):
+                assistant_msg["reasoning_content"] = last_reply["reasoning"]
+            extra_messages.append(assistant_msg)
+
+            for tc in calls:
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                name = fn.get("name", "")
+                raw_args = fn.get("arguments", {})
+                if isinstance(raw_args, str):
+                    try:
+                        args = json.loads(raw_args)
+                    except ValueError:
+                        args = {}
+                else:
+                    args = raw_args if isinstance(raw_args, dict) else {}
+
+                is_risky = name in RISKY_TOOLS
+                if on_update is not None:
+                    on_update({"event": "tool_call", "round": round_idx, "name": name, "arguments": args, "risky": is_risky})
+
+                approved = True
+                if is_risky and not auto_approve:
+                    approved = approval_fn(name, args) if approval_fn is not None else False
+
+                result = execute_tool(name, args, workspace=ROOT) if approved else "User declined tool execution."
+                tool_events.append({"name": name, "arguments": args, "approved": approved, "result": result[:2000]})
+                if on_update is not None:
+                    on_update({"event": "tool_result", "round": round_idx, "name": name, "approved": approved, "result": result[:1500]})
+                extra_messages.append({"role": "tool", "name": name, "content": result})
+
+            if on_update is not None:
+                on_update({"event": "round_reset"})
+
+        assert last_reply is not None
+        last_reply["tool_events"] = tool_events
+        last_reply["generated_tokens"] = total_generated
+        if total_elapsed > 0:
+            last_reply["elapsed_ms"] = total_elapsed
+        return last_reply
+
+    def _generate_once(self, data: dict, on_update=None, *, parse_tools: bool = False) -> dict:
         plan, prior = self.plan(data)
         kv_host = data.get("kv_host", False)
         if type(kv_host) is not bool:
@@ -277,6 +351,15 @@ class Chat:
         stop = next((pos for pos, i in enumerate(generated) if i in STOP_IDS), len(generated))
         answer_ids = prior + generated[:stop]
         answer, reasoning, open_think = self._reply_parts(answer_ids, plan.thinking)
+        tool_calls = []
+        if parse_tools and not open_think:
+            try:
+                parsed = parse_assistant_response_ids(answer_ids, self.tok)
+                tool_calls = parsed.get("tool_calls") or []
+                if parsed.get("content") is not None:
+                    answer = parsed["content"]
+            except ValueError:
+                pass
         if stop < len(generated):
             finish = "stop"
         elif len(answer_ids) >= ANSWER_LIMIT:
@@ -287,14 +370,17 @@ class Chat:
             finish = "length"
         decode = reply.get("decode") or {}
         ms = decode.get("ms", 0)
-        return {
-            "answer": answer, "answer_ids": answer_ids if finish in ("context", "length") else [],
+        res = {
+            "answer": answer, "answer_ids": answer_ids if finish in ("context", "length") and not tool_calls else [],
             "reasoning": reasoning, "thinking": plan.thinking, "reasoning_effort": plan.reasoning_effort, "thinking_open": open_think,
             "finish": finish, "generated_tokens": len(generated), "elapsed_ms": reply.get("elapsed_ms"),
             # Same definition as bench_decode.py: omit prefill and its first token.
             "decode_tps": (len(generated) - 1) * 1000 / ms if ms > 0 and len(generated) > 1 else None,
             "plan": plan.public(),
         }
+        if parse_tools:
+            res["_tool_calls"] = tool_calls
+        return res
 
 
 def another_engine(executable: Path) -> bool:
@@ -560,8 +646,20 @@ class ChatHandler(BaseHTTPRequestHandler):
                 # still synchronized even if the browser closes this tab.
                 connected = False
 
+        def approval_fn(name, args):
+            aid = uuid.uuid4().hex[:12]
+            ev = threading.Event()
+            entry = [ev, False]
+            with _APPROVAL_LOCK:
+                _PENDING_APPROVALS[aid] = entry
+            send({"event": "tool_approval", "approval_id": aid, "name": name, "arguments": args})
+            ev.wait(timeout=300)
+            with _APPROVAL_LOCK:
+                _PENDING_APPROVALS.pop(aid, None)
+            return bool(entry[1])
+
         try:
-            reply = chat.generate(data, on_update=send)
+            reply = chat.generate(data, on_update=send, approval_fn=approval_fn)
         except ChatError as exc:
             if not started:
                 raise
@@ -600,7 +698,7 @@ class ChatHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self._check_local()
-            if self.path not in ("/api/plan", "/api/chat", "/api/chat/stream", "/api/unload", "/api/configure"):
+            if self.path not in ("/api/plan", "/api/chat", "/api/chat/stream", "/api/unload", "/api/configure", "/api/tool_approve"):
                 raise ChatError("Страница не найдена.", 404)
             if self.headers.get_content_type() != "application/json":
                 raise ChatError("Ожидается запрос JSON.", 415)
@@ -635,6 +733,16 @@ class ChatHandler(BaseHTTPRequestHandler):
                     new_ctx = c
                 chat.engine.configure(model_dir=new_model, context=new_ctx)
                 value = {"state": chat.engine.status(), "context": chat.engine.context, "qsa": chat.engine.qsa, "model": chat.engine.model_name}
+            elif self.path == "/api/tool_approve":
+                aid = data.get("approval_id")
+                approved = bool(data.get("approved", False))
+                with _APPROVAL_LOCK:
+                    entry = _PENDING_APPROVALS.get(aid)
+                    if entry is None:
+                        raise ChatError("Запрос подтверждения не найден или уже истёк.", 404)
+                    entry[1] = approved
+                    entry[0].set()
+                value = {"ok": True, "approved": approved}
             elif self.path == "/api/plan":
                 plan, _ = chat.plan(data)
                 value = plan.public()

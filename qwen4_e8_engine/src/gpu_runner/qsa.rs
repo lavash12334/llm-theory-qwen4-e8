@@ -134,6 +134,12 @@ struct Admission {
     backing: Backing,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RamPrefix {
+    format: Format,
+    mapped_layers: u16,
+}
+
 #[cfg(windows)]
 fn available_page_ram() -> Result<PageRam, String> {
     #[repr(C)]
@@ -253,6 +259,41 @@ impl Qsa {
 
     pub(super) fn release_files(&mut self) {
         if self.kv_backing == Backing::File { self.reset(); }
+    }
+
+    pub(super) fn ram_prefix(&self) -> Option<RamPrefix> {
+        (self.kv_backing == Backing::Ram).then(|| {
+            let mapped_layers = self.prefix_mapped.iter().enumerate().fold(0, |mask, (layer, &mapped)| {
+                mask | (u16::from(mapped) << layer)
+            });
+            RamPrefix { format: self.ram_format, mapped_layers }
+        })
+    }
+
+    pub(super) fn can_reuse_ram_prefix(&self, saved: RamPrefix, end: usize, mtp: bool) -> bool {
+        self.ram_prefix() == Some(saved)
+            && StoreMode::from_env().is_ok_and(|mode| mode != StoreMode::File)
+            && available_page_ram().is_ok_and(|memory| {
+                same_ram_format(saved.format, end, mtp, self.ram_budget, memory.admission_capacity())
+            })
+    }
+
+    pub(super) fn rewind_ram_prefix(&mut self, saved: RamPrefix, target: usize, mtp: usize) -> bool {
+        // If the tail switched from direct to mapped storage, the original
+        // direct positions may have been evicted. Don't resurrect that layout.
+        if self.ram_prefix() != Some(saved) || target % GROUP != 0 || (mtp != 0 && mtp != target) { return false; }
+        let end = |layer| if layer < paged_kv::TARGET_LAYERS { target } else { mtp };
+        for (layer, pages) in self.pages.iter_mut().enumerate() {
+            if !pages.truncate_ram(end(layer)) { return false; }
+        }
+        let stride = self.max_seq;
+        for slots in &mut self.slots {
+            slots.retain_rows(|key| key % stride < end(key / stride));
+        }
+        // Only closed index groups are retained. Scoring masks the old groups
+        // after this boundary; forming new groups never reads the old raw ring.
+        self.traffic = Traffic::default();
+        true
     }
 
     pub(super) fn admit(&mut self, end: usize, mtp: bool, allow_no_mtp: bool) -> Result<bool, String> {
@@ -477,6 +518,14 @@ fn buffer(device: &wgpu::Device, label: &str, bytes: usize, usage: Usage) -> Res
 
 fn mtp_end(end: usize, mtp: bool) -> usize { if mtp { end.saturating_sub(1) } else { 0 } }
 
+fn same_ram_format(format: Format, end: usize, mtp: bool, budget: usize, capacity: usize) -> bool {
+    let draft_end = mtp_end(end, mtp);
+    // Retaining pages changes available RAM/commit. A Q4 hit is safe only
+    // when the configured budget, not this transient pressure, ruled out Q8.
+    format.bytes_for(end, draft_end) <= capacity.min(budget)
+        && (format == Format::Q8 || Format::Q8.bytes_for(end, draft_end) > budget)
+}
+
 fn choose_store(end: usize, mtp: bool, allow_no_mtp: bool, memory: usize, file: usize) -> Option<Admission> {
     let try_mode = |enabled: bool| [(Backing::Ram, memory), (Backing::File, file)].into_iter().find_map(|(backing, budget)| {
         [Format::Q8, Format::Q4].into_iter().find(|&format| format.bytes_for(end, mtp_end(end, enabled)) <= budget)
@@ -488,6 +537,15 @@ fn choose_store(end: usize, mtp: bool, allow_no_mtp: bool, memory: usize, file: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_reuse_never_locks_in_a_pressure_induced_format() {
+        assert!(same_ram_format(Format::Q4, 512, true, 4 * MIB, 9 * MIB));
+        assert!(!same_ram_format(Format::Q4, 512, true, 9 * MIB, 4 * MIB));
+        assert!(!same_ram_format(Format::Q4, 512, true, 4 * MIB, 3 * MIB));
+        assert!(same_ram_format(Format::Q8, 512, true, 9 * MIB, 9 * MIB));
+        assert!(!same_ram_format(Format::Q8, 512, true, 9 * MIB, 4 * MIB));
+    }
 
     #[test]
     fn sparse_packer_and_attention_compile_without_gpu() {

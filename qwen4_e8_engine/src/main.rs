@@ -6,7 +6,7 @@ mod sampling;
 
 use draft::{AdaptiveDraft, DraftTrace, ADAPTIVE_MAX_DEPTH};
 use forward::{AwqCalibCollector, Qwen4Runtime};
-use gpu_runner::{DecodeProfile, GpuRunner, MtpAlignedReport, MtpChainReport, PagedKvReport, QsaReport, RecursiveHead,
+use gpu_runner::{DecodeProfile, GpuRunner, MtpAlignedReport, MtpChainReport, PagedKvReport, PrefixCache, QsaReport, RecursiveHead,
     RoutingStats, VerifierKernel, VerifierKernels, DEFAULT_MAX_SEQ, DEFAULT_QSA_RAM_MB, DEFAULT_QSA_SEQ, EXPERIMENTAL_QSA_SEQ, MAX_BATCH,
     MAX_DENSE_SEQ, MAX_QSA_SEQ, STOP_TOKENS};
 use loader::{LoadedModel, StartupUpload};
@@ -82,6 +82,7 @@ impl ServeRequest {
 struct ServeResponse {
     generated_tokens: Vec<usize>,
     elapsed_ms: f64,
+    prefix_reused: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_seq: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,8 +214,9 @@ fn send_committed(out: &mut dyn Write, tokens: &[usize], max_seq: Option<usize>)
     write_jsonl(out, &ServeChunk { event: "tokens", tokens, max_seq }).map_err(|e| e.to_string())
 }
 
-fn serve_prefill(rt: &mut GpuRunner, tokens: &[usize], mtp: bool, dump_hidden: bool) -> Result<(usize, usize, Option<Vec<f32>>), String> {
-    let mut pos = 0;
+fn serve_prefill(rt: &mut GpuRunner, cache: &mut PrefixCache, tokens: &[usize], mut pos: usize, mtp: bool,
+    dump_hidden: bool) -> Result<(usize, usize, Option<Vec<f32>>), String>
+{
     loop {
         let end = prefill_end(pos, tokens.len(), rt.prefill_batch_limit());
         let last = end == tokens.len();
@@ -228,19 +230,19 @@ fn serve_prefill(rt: &mut GpuRunner, tokens: &[usize], mtp: bool, dump_hidden: b
         }
         rt.checkpoint_paged_kv(end)?;
         if last { return Ok((preds[lane], lane, hidden)); }
+        cache.save(rt, tokens, end, mtp);
         pos = end;
     }
 }
 
 fn serve_sampled(rt: &mut GpuRunner, req: ServeRequest, config: sampling::Config, out: &mut dyn Write,
-    max_new: usize, max_seq: Option<usize>, kv_host: bool) -> Result<ServeResponse, String>
+    max_new: usize, max_seq: Option<usize>, kv_host: bool, cache: &mut PrefixCache) -> Result<ServeResponse, String>
 {
     let vocab = rt.model.index.tensors["lm_head.weight"].shape[0];
     if req.tokens.iter().any(|&id| id >= vocab) { return Err("Prompt token outside the sampling vocabulary".into()); }
     let t0 = Instant::now();
-    rt.reset_state();
-    rt.admit_qsa(req.tokens.len() + max_new, false, false)?;
-    let (_, lane, hidden_last) = serve_prefill(rt, &req.tokens, false, req.dump_hidden)?;
+    let (prefix_reused, _) = cache.start(rt, &req.tokens, req.tokens.len() + max_new, false, false)?;
+    let (_, lane, hidden_last) = serve_prefill(rt, cache, &req.tokens, prefix_reused, false, req.dump_hidden)?;
     let mut generated = Vec::with_capacity(max_new);
     let mut stats = DecodeStats::default();
     if max_new > 0 {
@@ -268,13 +270,15 @@ fn serve_sampled(rt: &mut GpuRunner, req: ServeRequest, config: sampling::Config
     let paged_kv = rt.finish_paged_kv()?;
     let qsa = rt.qsa_report();
     Ok(ServeResponse {
-        generated_tokens: generated, elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, max_seq, decode: Some(stats),
+        generated_tokens: generated, elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, prefix_reused, max_seq, decode: Some(stats),
         kv_location: if paged_kv.is_some() || qsa.is_some() { Some("gpu+host") } else { kv_host.then_some("host") },
         paged_kv, qsa, hidden_last,
     })
 }
 
-fn serve_gpu(rt: &mut GpuRunner, req: ServeRequest, out: &mut dyn Write, kv_host: bool, bench_kernel: Option<VerifierKernel>, tuning: ServeTuning) -> Result<ServeResponse, String> {
+fn serve_gpu(rt: &mut GpuRunner, req: ServeRequest, out: &mut dyn Write, kv_host: bool, bench_kernel: Option<VerifierKernel>,
+    tuning: ServeTuning, cache: &mut PrefixCache) -> Result<ServeResponse, String>
+{
     let vocab = rt.model.index.tensors["model.language_model.embed_tokens.weight"].shape[0];
     let max_new = req.generation_budget(rt.max_seq())?;
     let max_seq = (rt.max_seq() != DEFAULT_MAX_SEQ).then_some(rt.max_seq());
@@ -283,7 +287,7 @@ fn serve_gpu(rt: &mut GpuRunner, req: ServeRequest, out: &mut dyn Write, kv_host
     }
     if let Some(config) = sampling::Config::from_options(req.temperature, req.top_p, req.repeat_penalty, req.seed)? {
         if bench_kernel.is_some() || req.profile_decode { return Err("Sampling requires ordinary GPU --serve without decode profiling".into()); }
-        return serve_sampled(rt, req, config, out, max_new, max_seq, kv_host);
+        return serve_sampled(rt, req, config, out, max_new, max_seq, kv_host, cache);
     }
     let mtp_depth = req.effective_mtp_depth()?;
     if req.speculation == Speculation::Mtp && !rt.has_mtp() {
@@ -304,14 +308,13 @@ fn serve_gpu(rt: &mut GpuRunner, req: ServeRequest, out: &mut dyn Write, kv_host
         }
     }
     let t0 = Instant::now();
-    rt.reset_state();
-    let admitted_mtp = rt.admit_qsa(req.tokens.len() + max_new, mtp_active, automatic)?;
+    let (prefix_reused, admitted_mtp) = cache.start(rt, &req.tokens, req.tokens.len() + max_new, mtp_active, automatic)?;
     let mtp_fallback = if mtp_active && !admitted_mtp { Some("qsa_ram") }
         else if automatic && rt.mtp_vram_fallback() { Some("qsa_vram") } else { None };
     mtp_active = admitted_mtp;
 
     let prompt_len = req.tokens.len();
-    let (mut next_tok, mut last_lane, hidden_last) = serve_prefill(rt, &req.tokens, mtp_active, req.dump_hidden)?;
+    let (mut next_tok, mut last_lane, hidden_last) = serve_prefill(rt, cache, &req.tokens, prefix_reused, mtp_active, req.dump_hidden)?;
     // This prediction comes from target prefill, before any speculative work.
     let mut sent = 0;
     if req.stream && max_new > 0 {
@@ -449,7 +452,7 @@ fn serve_gpu(rt: &mut GpuRunner, req: ServeRequest, out: &mut dyn Write, kv_host
         elapsed_ms, stats.mtp_accepted, stats.mtp_proposed, stats.ngram_accepted, stats.ngram_proposed,
     );
     Ok(ServeResponse {
-        generated_tokens: generated, elapsed_ms, max_seq, decode: Some(stats),
+        generated_tokens: generated, elapsed_ms, prefix_reused, max_seq, decode: Some(stats),
         kv_location: if paged_kv.is_some() || qsa.is_some() { Some("gpu+host") } else { kv_host.then_some("host") },
         paged_kv, qsa, hidden_last,
     })
@@ -472,7 +475,7 @@ fn bench_mtp_gpu(rt: &mut GpuRunner, req: MtpBenchRequest, out: &mut dyn Write) 
                 return Err("The Cyrillic head experiment requires speculation=adaptive".into());
             }
             let tuning = ServeTuning { recursive_head, fuse_linear_restore };
-            let response = serve_gpu(rt, request, out, false, Some(VerifierKernel::Legacy), tuning)?;
+            let response = serve_gpu(rt, request, out, false, Some(VerifierKernel::Legacy), tuning, &mut PrefixCache::new(false))?;
             Ok(MtpBenchResponse::Decode { response, recursive_head, fuse_linear_restore })
         }
         MtpBenchRequest::Aligned { tokens, known_output } => rt.probe_mtp_aligned(&tokens, &known_output).map(MtpBenchResponse::Aligned),
@@ -611,12 +614,15 @@ mod serve_tests {
     fn hidden_capture_is_opt_in_and_only_in_the_final_response() {
         assert!(!serde_json::from_str::<ServeRequest>(r#"{"tokens":[9]}"#).unwrap().dump_hidden);
         assert!(serde_json::from_str::<ServeRequest>(r#"{"tokens":[9],"dump_hidden":true}"#).unwrap().dump_hidden);
-        let mut response = ServeResponse { generated_tokens: Vec::new(), elapsed_ms: 0.0, max_seq: None,
+        let mut response = ServeResponse { generated_tokens: Vec::new(), elapsed_ms: 0.0, prefix_reused: 0, max_seq: None,
             decode: None, kv_location: None, paged_kv: None, qsa: None, hidden_last: None };
         assert!(serde_json::to_value(&response).unwrap().get("hidden_last").is_none());
         response.hidden_last = Some(vec![0.5; 2048]);
         let value = serde_json::to_value(&response).unwrap();
         assert_eq!(value["hidden_last"].as_array().unwrap().len(), 2048);
+        assert_eq!(value["prefix_reused"], 0);
+        let chunk = ServeChunk { event: "tokens", tokens: &[9], max_seq: None };
+        assert!(serde_json::to_value(chunk).unwrap().get("prefix_reused").is_none());
     }
 
     #[test]
@@ -666,6 +672,12 @@ mod serve_tests {
 }
 
 fn jsonl_loop<Req: serde::de::DeserializeOwned, Resp: Serialize>(mut run: impl FnMut(Req, &mut dyn Write) -> Result<Resp, String>) {
+    jsonl_loop_with_errors(|req, out| req.and_then(|req| run(req, out)));
+}
+
+fn jsonl_loop_with_errors<Req: serde::de::DeserializeOwned, Resp: Serialize>(
+    mut run: impl FnMut(Result<Req, String>, &mut dyn Write) -> Result<Resp, String>,
+) {
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -673,8 +685,8 @@ fn jsonl_loop<Req: serde::de::DeserializeOwned, Resp: Serialize>(mut run: impl F
             Ok(l) if !l.trim().is_empty() => l,
             _ => continue,
         };
-        let resp = serde_json::from_str(&line).map_err(|e| format!("Bad JSON: {e}"))
-            .and_then(|req| run(req, &mut stdout));
+        let req = serde_json::from_str(&line).map_err(|e| format!("Bad JSON: {e}"));
+        let resp = run(req, &mut stdout);
         let written = match resp {
             Ok(resp) => write_jsonl(&mut stdout, &resp),
             Err(error) => write_jsonl(&mut stdout, &serde_json::json!({"error": error})),
@@ -968,12 +980,22 @@ fn main() {
             jsonl_loop(|req: KernelBenchRequest, out| {
                 let KernelBenchRequest { request, verify_kernel } = req;
                 gpu_rt.check_verifier_kernel(verify_kernel)?;
-                let response = serve_gpu(&mut gpu_rt, request, out, kv_host, Some(verify_kernel), ServeTuning::default())?;
+                let response = serve_gpu(&mut gpu_rt, request, out, kv_host, Some(verify_kernel), ServeTuning::default(),
+                    &mut PrefixCache::new(false))?;
                 Ok(KernelBenchResponse { response, verify_kernel })
             });
         } else {
-            jsonl_loop(|req, out| {
-                let result = serve_gpu(&mut gpu_rt, req, out, kv_host, None, ServeTuning::default());
+            let mut prefix = PrefixCache::new(!qsa_probe_window && std::env::var("QWEN4_PREFIX_CACHE").as_deref() != Ok("0"));
+            jsonl_loop_with_errors(|request: Result<ServeRequest, String>, out| {
+                let result = request.and_then(|req| {
+                    if req.profile_decode {
+                        prefix.invalidate();
+                        serve_gpu(&mut gpu_rt, req, out, kv_host, None, ServeTuning::default(), &mut PrefixCache::new(false))
+                    } else {
+                        serve_gpu(&mut gpu_rt, req, out, kv_host, None, ServeTuning::default(), &mut prefix)
+                    }
+                });
+                prefix.finish(&mut gpu_rt, result.is_ok());
                 gpu_rt.release_qsa_files();
                 result
             });
@@ -1035,6 +1057,7 @@ fn main() {
             let resp = ServeResponse {
                 generated_tokens: generated,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                prefix_reused: 0,
                 max_seq: None,
                 decode: None,
                 kv_location: None,

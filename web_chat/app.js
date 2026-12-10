@@ -7,6 +7,9 @@ const modelSelect = $('model-select');
 const contextSelect = $('context-select');
 const reasoningEffort = $('reasoning-effort');
 const effortPills = Array.from(document.querySelectorAll('.effort-pill'));
+const toolsEnabled = $('tools-enabled');
+const toolsAuto = $('tools-auto');
+const toolsAutoWrap = $('tools-auto-wrap');
 const scrollArea = $('scroll-area');
 const conversation = $('conversation');
 const storeKey = 'qwen-local-chat-v1';
@@ -56,12 +59,15 @@ function applyEffort(value) {
 }
 
 applyEffort(initialEffort);
+toolsEnabled.checked = Boolean(saved.toolsEnabled);
+toolsAuto.checked = Boolean(saved.toolsAuto);
 if (memory.value) $('memory-panel').open = true;
 
 function save() {
   try {
     localStorage.setItem(storeKey, JSON.stringify({ turns, memory: memory.value,
-      reasoningEffort: reasoningEffort.value, thinking: reasoningEffort.value !== 'off' }));
+      reasoningEffort: reasoningEffort.value, thinking: reasoningEffort.value !== 'off',
+      toolsEnabled: toolsEnabled.checked, toolsAuto: toolsAuto.checked }));
   } catch {
     // Chat still works in memory if browser storage is unavailable or full.
   }
@@ -110,7 +116,7 @@ async function streamChat(data, onUpdate) {
       while ((newline = buffer.indexOf('\n')) !== -1) {
         const event = JSON.parse(buffer.slice(0, newline));
         buffer = buffer.slice(newline + 1);
-        if (event.event === 'update') onUpdate(event);
+        if (['update', 'tool_call', 'tool_approval', 'tool_result', 'round_reset'].includes(event.event)) onUpdate(event);
         if (event.event === 'done') return event.reply;
         if (event.event === 'error') throw Object.assign(new Error(event.error), { info: event });
       }
@@ -128,6 +134,9 @@ function syncControls() {
   $('unload').disabled = busy || state !== 'ready';
   $('new-chat').disabled = busy;
   reasoningEffort.disabled = busy;
+  toolsEnabled.disabled = busy;
+  toolsAuto.disabled = busy || !toolsEnabled.checked;
+  toolsAutoWrap.hidden = !toolsEnabled.checked;
   modelSelect.disabled = busy || modelSelect.options.length <= 1;
   contextSelect.disabled = busy;
   for (const pill of effortPills) pill.disabled = busy;
@@ -211,6 +220,8 @@ function makePayload(question, continuing = false) {
     continue_ids: continuing ? turns.at(-1).reply.answer_ids : [],
     reasoning_effort: effort,
     thinking: effort !== 'off',
+    tools: toolsEnabled.checked,
+    auto_approve: toolsAuto.checked,
     kv_host: false };
   let bytes = utf8.encode(JSON.stringify(data)).length;
   const limit = bodyLimit;
@@ -282,6 +293,8 @@ function reasoningBlock(text, live = false, open = false) {
 }
 
 function renderLive(body, reply) {
+  const toolsBox = node('div', undefined, 'tool-list');
+  toolsBox.hidden = true;
   const reasoning = reasoningBlock(reply?.reasoning ?? '', true, true);
   const answer = node('div', reply?.answer ?? '', 'live-text');
   const item = node('div', undefined, 'pending-text');
@@ -292,8 +305,13 @@ function renderLive(body, reply) {
   item.append(dots, label);
   reasoning.details.hidden = !reply?.reasoning;
   answer.hidden = !reply?.answer;
-  body.append(reasoning.details, answer, item);
-  pending.live = { reasoning, answer, label };
+  body.append(toolsBox, reasoning.details, answer, item);
+  pending.live = { toolsBox, reasoning, answer, label };
+}
+
+function formatToolCall(name, args) {
+  const short = JSON.stringify(args || {});
+  return `${name}(${short.length > 140 ? short.slice(0, 140) + '…' : short})`;
 }
 
 function updateLive(event, start) {
@@ -302,15 +320,56 @@ function updateLive(event, start) {
     pending.ttft = performance.now() - start;
     setStatus('running');
   }
-  const { reasoning, answer, label } = pending.live;
-  for (const [key, element, wrapper] of [['answer', answer, answer], ['reasoning', reasoning.content, reasoning.details]]) {
-    if (typeof event[key] === 'string') pending[key] = event[key];
-    else if (typeof event[`${key}_delta`] === 'string') pending[key] += event[`${key}_delta`];
-    if (element.textContent !== pending[key]) element.textContent = pending[key];
-    wrapper.hidden = !pending[key];
+  const { toolsBox, reasoning, answer, label } = pending.live;
+  if (event.event === 'tool_call') {
+    toolsBox.hidden = false;
+    const card = node('div', formatToolCall(event.name, event.arguments), 'tool-card');
+    toolsBox.append(card);
+    label.textContent = `Вызов: ${event.name}…`;
+  } else if (event.event === 'tool_approval') {
+    toolsBox.hidden = false;
+    const box = node('div', undefined, 'tool-approval');
+    const title = node('div', `Разрешить ${formatToolCall(event.name, event.arguments)}?`, 'tool-approval-title');
+    const actions = node('div', undefined, 'tool-approval-actions');
+    const allow = node('button', 'Разрешить', 'tool-btn tool-btn-allow');
+    const deny = node('button', 'Отклонить', 'tool-btn tool-btn-deny');
+    allow.type = deny.type = 'button';
+    const respond = async (approved) => {
+      allow.disabled = deny.disabled = true;
+      await api('tool_approve', { approval_id: event.approval_id, approved });
+      box.classList.add(approved ? 'is-approved' : 'is-denied');
+      actions.replaceChildren(node('span', approved ? 'Разрешено' : 'Отклонено', 'tool-decision'));
+    };
+    allow.addEventListener('click', () => respond(true));
+    deny.addEventListener('click', () => respond(false));
+    actions.append(allow, deny);
+    box.append(title, actions);
+    toolsBox.append(box);
+    label.textContent = `Ожидаю подтверждения: ${event.name}`;
+  } else if (event.event === 'tool_result') {
+    toolsBox.hidden = false;
+    const det = node('details', undefined, 'tool-result');
+    det.append(node('summary', `Результат ${event.name}${event.approved === false ? ' (отклонено)' : ''}`));
+    det.append(node('pre', event.result || '(пусто)'));
+    toolsBox.append(det);
+    label.textContent = 'Анализирую результат…';
+  } else if (event.event === 'round_reset') {
+    pending.answer = '';
+    pending.reasoning = '';
+    answer.textContent = '';
+    answer.hidden = true;
+    reasoning.content.textContent = '';
+    reasoning.details.hidden = true;
+  } else {
+    for (const [key, element, wrapper] of [['answer', answer, answer], ['reasoning', reasoning.content, reasoning.details]]) {
+      if (typeof event[key] === 'string') pending[key] = event[key];
+      else if (typeof event[`${key}_delta`] === 'string') pending[key] += event[`${key}_delta`];
+      if (element.textContent !== pending[key]) element.textContent = pending[key];
+      wrapper.hidden = !pending[key];
+    }
+    const phase = event.thinking_open ? 'Qwen рассуждает…' : 'Qwen отвечает…';
+    if (label.textContent !== phase) label.textContent = phase;
   }
-  const phase = event.thinking_open ? 'Qwen рассуждает…' : 'Qwen отвечает…';
-  if (label.textContent !== phase) label.textContent = phase;
   if (follow) scrollArea.scrollTop = scrollArea.scrollHeight;
 }
 
@@ -332,6 +391,16 @@ function renderTurn(question, reply, last, omitted, waiting) {
     return turn;
   }
   if (reply) {
+    if (Array.isArray(reply.tool_events) && reply.tool_events.length) {
+      const box = node('div', undefined, 'tool-list');
+      for (const te of reply.tool_events) {
+        const det = node('details', undefined, 'tool-result');
+        det.append(node('summary', `${formatToolCall(te.name, te.arguments)}${te.approved === false ? ' · отклонено' : ''}`));
+        det.append(node('pre', te.result || '(пусто)'));
+        box.append(det);
+      }
+      body.append(box);
+    }
     if (reply.reasoning?.trim()) body.append(reasoningBlock(reply.reasoning, false, !reply.answer.trim()).details);
     const article = node('div', undefined, 'markdown');
     if (reply.answer.trim()) article.append(markdown(reply.answer));
@@ -429,6 +498,9 @@ for (const setting of [memory, reasoningEffort]) {
     if (setting === reasoningEffort) applyEffort(reasoningEffort.value);
     save(); error(); preview();
   });
+}
+for (const toggle of [toolsEnabled, toolsAuto]) {
+  toggle.addEventListener('change', () => { syncControls(); save(); preview(); });
 }
 for (const pill of effortPills) {
   pill.addEventListener('click', () => {

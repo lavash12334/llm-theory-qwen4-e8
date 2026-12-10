@@ -39,6 +39,15 @@ impl SlotTable {
         self.cursor = 0;
     }
 
+    pub(in crate::gpu_runner) fn retain_rows(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        let rows = &mut self.rows;
+        self.by_row.retain(|&key, slot| {
+            if keep(key) { return true; }
+            rows[*slot as usize] = None;
+            false
+        });
+    }
+
     pub(in crate::gpu_runner) fn seed_prefix(&mut self, base: usize, len: usize) {
         assert!(self.by_row.is_empty() && len <= self.rows.len());
         for (slot, dst) in self.rows[..len].iter_mut().enumerate() {
@@ -204,6 +213,18 @@ impl GpuSlots {
         pass.set_bind_group(0, &self.bindings, &[]);
         pass.dispatch_workgroups(misses as u32, 1, 1);
     }
+}
+
+#[test]
+fn rewinding_shared_slots_keeps_only_authoritative_layer_rows() {
+    let mut table = SlotTable::new(8);
+    table.pin(&[1, 4, 50, 54, 100]);
+    let kept = [table.slot(1), table.slot(50)];
+    table.retain_rows(|key| key / 50 < 2 && key % 50 < 4);
+    assert_eq!(table.resident_rows().collect::<Vec<_>>(), [1, 50]);
+    assert_eq!([table.slot(1), table.slot(50)], kept);
+    let (misses, _) = table.pin(&[1, 4, 50, 54]);
+    assert_eq!(misses.into_iter().map(|(key, _)| key).collect::<Vec<_>>(), [4, 54]);
 }
 
 #[test]

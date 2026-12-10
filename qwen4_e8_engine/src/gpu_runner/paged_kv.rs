@@ -158,6 +158,14 @@ impl PagedKv {
         self.mtp = Backing::default();
     }
 
+    pub(super) fn truncate(&mut self, target: usize, mtp: usize) {
+        // finish() drained the readbacks. The GPU pool is directly addressed;
+        // only the sealed host copies have an explicit length to trim.
+        debug_assert!(self.target.pending.is_empty() && self.mtp.pending.is_empty());
+        self.target.pages.truncate(target / PAGE_TOKENS);
+        self.mtp.pages.truncate(mtp / PAGE_TOKENS);
+    }
+
     pub(super) fn checkpoint(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
                              target_end: usize, mtp_end: usize) -> Result<(), String> {
         assert!(mtp_end <= target_end && target_end <= self.layout.max_seq);
