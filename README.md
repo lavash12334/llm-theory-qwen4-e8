@@ -23,7 +23,14 @@
 | **QSA File-backed Q4 (`1M`)** | `1 048 576` | — | **`45.1 tok/s`** (`416+16`) | Временный `mmap` в `%TEMP%`, без MTP |
 | **Prefix KV Cache (V5, `--serve`)** | `qsa-sparse` (`4112` reused) | **`145.3 мс`** (вместо `18 815 мс`, **129×**) | — | Побитное совпадение ID и `hidden_last` с холодным префиллом |
 
-## Локальный веб-чат
+## Нативный десктоп-чат (`qwen4_desktop.exe`, без браузера и Python)
+
+Нативное приложение на Rust + `eframe`/`egui`: запускает `qwen4_e8_engine.exe --serve` напрямую, рендерит ответы в реальном времени (сворачиваемые блоки `<think>` и карточки инструментов), сохраняет историю чатов локально и не требует ни браузера, ни Python.
+
+- **Запуск:** двойной клик по **`start_desktop.bat`** или прямой запуск `qwen4_desktop\target\release\qwen4_desktop.exe` (в релизном архиве — `qwen4_desktop.exe` в корне).
+- **Все возможности:** выбор модели (`out_qwen4_e8` / `out_qwen4_e8_uncensored`), окна от `512` до `1M`, уровни рассуждений (`off`/`low`/`high`/`xhigh`), `max_new_tokens` до `65 536`, семплинг (`temperature`, `top_p`, `repeat_penalty`, `seed`), `pinned_facts`, все 7 инструментов (`web_search`, `fetch_url`, `list_dir`, `read_file`, `write_file`, `edit_file`, `run_command`) с подтверждением/авто-режимом, кнопка «Выгрузить модель» и живая телеметрия (`tok/s`, `prefix_reused`).
+
+## Локальный веб-чат (альтернатива в браузере)
 
 При готовых весах (`out_qwen4_e8` или `out_qwen4_e8_uncensored`) и собранном `qwen4_e8_engine.exe` достаточно запустить **`start_chat.bat`** двойным кликом или выполнить:
 
@@ -53,6 +60,7 @@
 ## Состав репозитория
 
 - `qwen4_e8_engine/` — движок на Rust + `wgpu` (Vulkan) с WGSL-шейдерами под RDNA2 (`fwht`, `e8_high_matvec`, `e8_med_matvec`, `q8_0_matvec`, QSA).
+- `qwen4_desktop/` + `start_desktop.bat` — нативное Windows-приложение на Rust (`eframe`/`egui`) со встроенным токенизатором и Tool Calling (без браузера и Python).
 - `web_chat.py` + `web_chat/` + `chat_tools.py` — офлайн веб-чат на Python/JS/CSS с поддержкой Tool Calling и лимитом ответа до 65k токенов.
 - `start_chat.bat` — запуск веб-чата в один клик под Windows.
 - `convert_qwen4_e8.py` — потоковый конвертер с `--stream-hf` (или `--local-dir`), потребляющий `< 3 ГБ` ОЗУ.

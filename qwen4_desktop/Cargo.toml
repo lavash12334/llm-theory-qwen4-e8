@@ -1,0 +1,26 @@
+[package]
+name = "qwen4_desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
+cap-tempfile = "4.0.3"
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11"] }
+fs2 = "0.4.3"
+regex = "1.12"
+scraper = { version = "0.24", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tempfile = "3.24"
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["native-tls", "gzip"] }
+url = "2.5"
+
+[target.'cfg(windows)'.dependencies]
+base64 = "0.22"
+command-group = "5.0.1"
